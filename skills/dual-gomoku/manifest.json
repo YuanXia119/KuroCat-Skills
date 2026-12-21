@@ -2,10 +2,11 @@
   "schemaVersion": 1,
   "id": "dual-gomoku",
   "code": "KCS-DUAL-GOMOKU",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "apiVersion": 3,
   "minClientVersion": "5.2.7",
-  "author": "YuanXia119",
+  "author": "YuanXia",
+  "authorUrl": "https://github.com/YuanXia119",
   "license": "MIT",
   "official": false,
   "featured": true,
@@ -28,8 +29,8 @@
     "width": 540,
     "height": 540,
     "resizable": true,
-    "minWidth": 440,
-    "minHeight": 460
+    "minWidth": 220,
+    "minHeight": 248
   },
   "name": {
     "zh-CN": "双猫五子棋",
@@ -43,36 +44,36 @@
     "de-DE": "Zwei-Katzen-Gomoku"
   },
   "tagline": {
-    "zh-CN": "社区 @YuanXia119 共创：15 路温润木纹棋盘、双方真实 2D/3D 猫头像与真实手臂 1:1 落子、支持盲盒直匹与对方一键代装",
-    "zh-TW": "社群 @YuanXia119 共創：15 路溫潤木紋棋盤、雙方真實 2D/3D 貓頭像與真實手臂 1:1 落子、支援盲盒直匹與對方一鍵代裝",
-    "en-US": "Community craft by @YuanXia119: Kaya wood 15x15 board, live 2D/3D pet portraits & 1:1 real arm stone placement, blindbox match & 1-click peer install",
-    "ja-JP": "コミュニティ @YuanXia119 作：木目15路盤、ふた猫SVGリアクション、連珠禁じ手、90msリアルタイム狙いリング＆AI練習",
-    "ko-KR": "커뮤니티 @YuanXia119 제작: 원목 15줄 바둑판, 실시간 고양이 SVG 표정, 렌주 금수, 90ms 조준 링 및 AI 대련",
-    "es-ES": "Creado por @YuanXia119: tablero de madera 15x15, avatares felinos SVG, reglas Renju, mira en tiempo real de 90ms e IA",
-    "pt-BR": "Criado por @YuanXia119: tabuleiro de madeira 15x15, gatos SVG com expressões, regras Renju, mira em tempo real 90ms e IA",
-    "ru-RU": "От @YuanXia119: деревянная доска 15×15, SVG-коты с эмоциями, правила Рэндзю, прицел соперника 90 мс и спарринг с ИИ",
-    "de-DE": "Von @YuanXia119: Holzbrett 15×15, SVG-Katzen mit Mimik, Renju-Regeln, 90ms-Echtzeit-Zielring & KI-Sparring"
+    "zh-CN": "社区 YuanXia 共创：540×540 经典双栏 + 220×248 纯棋盘小窗、快捷隐藏、全键位自定义与窗口/偏好永久记忆",
+    "zh-TW": "社群 YuanXia 共創：540×540 經典雙欄 + 220×248 純棋盤小窗、快捷隱藏、全鍵位自訂與視窗/偏好永久記憶",
+    "en-US": "By YuanXia: 540x540 dual-cat Gomoku + 220x248 Board-Only mode, Quick Hide, customizable hotkeys & persistent size/prefs",
+    "ja-JP": "コミュニティ YuanXia 作：標準540×540対局＋最小220×248盤面のみモード、クイック非表示、全ショートカット設定＆サイズ/設定記憶",
+    "ko-KR": "커뮤니티 YuanXia 제작: 기본 540×540 + 최소 220×248 바둑판 전용 모드, 빠른 숨기기, 단축키 커스텀 & 창 크기/설정 영구 저장",
+    "es-ES": "Por YuanXia: Gomoku 540x540 + Solo Tablero (220x248), ocultado rápido, atajos personalizables y tamaño/ajustes guardados",
+    "pt-BR": "Por YuanXia: Gomoku 540x540 + Só Tabuleiro (220x248), ocultação rápida, atalhos personalizáveis e tamanho/preferências salvos",
+    "ru-RU": "От YuanXia: гомоку 540×540 + «Только доска» (220×248), быстрое скрытие, настройка клавиш и сохранение размера/настроек",
+    "de-DE": "Von YuanXia: Gomoku 540×540 + Nur-Brett-Modus (220×248), Schnell-Verstecken, freie Hotkeys & gespeicherte Größe/Optionen"
   },
   "description": {
-    "zh-CN": "由社区开发者 @YuanXia119（PR #323）贡献并深度适配 KuroCat Skills API v3.1 的双猫实时对弈五子棋。内置温润木纹 15×15 棋盘、坐标/手数切换、可选黑方连珠禁手（三三/四四/长连）校验；自动抓取双方真实 2D/3D 猫咪、自定义皮肤与 GLB 角色的干净头照和真实手臂/猫爪贴图，在棋盘交叉点 1:1 伸手落子；支持 90ms 实时对手瞄准环、4 种合规猫语快捷气泡、无死锁悔棋与换先重开协商、Web Audio 清脆落子音效及单人 AI 练手。支持钉到「盲盒」直接匹配或串门邀请好友（对方接受后才弹出棋盘，未安装时自动弹窗一键安全代装直入）。",
-    "zh-TW": "由社群開發者 @YuanXia119（PR #323）貢獻並適配 KuroCat Skills API v3 的雙貓即時對弈五子棋。內建木紋 15×15 棋盤、座標/手數切換、可選黑方連珠禁手（三三/四四/長連）校驗、雙貓 SVG 動態情緒頭像、4 種快捷貓語氣泡、90ms 對手懸停預覽環、無死鎖悔棋與換先重開協商、清脆落子音效及單人 AI 陪練。串門時點擊「邀請好友對弈」即可即時連線開局。",
-    "en-US": "Real-time dual-cat Gomoku contributed by @YuanXia119 (PR #323) and ported to KuroCat Skills API v3 (`visit.coop`). Features a warm Kaya wood 15x15 canvas board, toggleable coordinates & move numbers, optional Renju forbidden-move checking (double-three, double-four, overline), breed-matched SVG cat avatars with dynamic moods, 4 quick cat-speech bubbles, 90ms real-time peer hover aim ring, deadlock-free undo & rematch negotiation, Web Audio stone clacks, state resync, and a built-in AI sparring partner. Invite your visiting friend in one click (with automatic one-click install card if they don't have it yet) and celebrate victories with your desktop cat.",
-    "ja-JP": "コミュニティ開発者 @YuanXia119（PR #323）によるリアルタイム対戦五目並べの KuroCat Skills API v3 対応版です。温かみのある15路木目盤、座標・手数表示、連珠禁じ手（三三・四四・長連）、毛色対応SVG猫アバター＆リアクション、4種の猫語バブル、90msリアルタイム相手の狙いリング、デッドロック防止の待った・再戦合意、Web Audio着手音、ソロAI練習を搭載。串門ルームからワンクリックで友達を招待できます。",
-    "ko-KR": "커뮤니티 개발자 @YuanXia119(PR #323)가 기여하고 KuroCat Skills API v3로 이식한 실시간 두 고양이 오목입니다. 따뜻한 원목 15×15 바둑판, 좌표/수순 표시, 선택형 렌주 금수(삼삼/사사/장목) 판정, 털색 연동 SVG 고양이 아바타와 감정 표현, 4종 퀵 말풍선, 90ms 실시간 상대 조준 링, 교착 없는 무르기/재대국 합의, 착수 효과음 및 AI 대련을 지원합니다.",
-    "es-ES": "Gomoku en tiempo real para dos gatos aportado por @YuanXia119 (PR #323) y adaptado a KuroCat Skills API v3. Incluye tablero de madera 15x15, coordenadas y numeración de jugadas, reglas Renju opcionales (doble tres, doble cuatro, línea larga), avatares SVG según la raza con expresiones dinámicas, 4 burbujas rápidas, anillo de puntería rival en tiempo real (90ms), deshacer/revancha sin bloqueos, sonido de fichas e IA de práctica.",
-    "pt-BR": "Gomoku em tempo real de dois gatos contribuído por @YuanXia119 (PR #323) e portado para KuroCat Skills API v3. Traz tabuleiro de madeira 15x15, coordenadas e números de jogadas, regras Renju opcionais (duplo três, duplo quatro, linha longa), avatares SVG com expressões dinâmicas, 4 balões rápidos, mira do oponente em tempo real (90ms), desfazer/revanche sem travamentos, som de pedras e IA de treino.",
-    "ru-RU": "Гомоку в реальном времени для двух котов от @YuanXia119 (PR #323), портированное на KuroCat Skills API v3. Деревянная доска 15×15, координаты и нумерация ходов, опциональные правила Рэндзю (3-3, 4-4, длинный ряд), SVG-аватары котов с эмоциями, 4 быстрых реплики, прицел соперника (90 мс), отмена хода и реванш без зависаний, звук фишек и спарринг с ИИ.",
-    "de-DE": "Echtzeit-Gomoku für zwei Katzen von @YuanXia119 (PR #323), portiert auf KuroCat Skills API v3. Mit warmem 15×15-Holzbrett, Koordinaten & Zugnummern, optionalen Renju-Regeln (Doppel-Drei, Doppel-Vier, Überlänge), SVG-Katzenavataren mit dynamischer Mimik, 4 Schnell-Sprechblasen, 90ms-Gegner-Zielring, deadlock-freiem Rückzug/Revanche, Steinklacken per Web Audio und KI-Sparring."
+    "zh-CN": "由社区开发者 YuanXia（PR #323）贡献并深度适配 KuroCat Skills API v3.1 的双猫实时对弈五子棋。保留原版 540×540 经典双栏大窗体验，同时新增「纯棋盘迷你模式」（最低可缩至 220×248 并常驻「返回正常」按钮）、「快捷隐藏窗口」（默认 Alt+H，自动保存单人残局并保留桌宠 Dock 挂件一键续盘）与「老板键工作便签伪装」（默认 Esc，联机不断线且自动静音）；点击「⚙️ 设置」可自由录制或一键还原全部 6 项快捷键，并在「窗口与偏好」中切换尺寸预设（自适应 / 迷你 240×272 / 紧凑 340×390 / 经典 540×540）；窗口大小、纯棋盘视图、暖木/低调浅灰配色、音效静音、坐标 XY、手数 #、默认黑方禁手与所有自定义键位均永久保存于本地隔离存储，每次打开延续上次设置直到再次修改；完整保留双方真实 2D/3D/GLB 头像与手臂 1:1 等比落子、4 种陌生人合规快捷气泡、防伪造状态同步及单人 AI 陪练。",
+    "zh-TW": "由社群開發者 YuanXia（PR #323）貢獻並深度適配 KuroCat Skills API v3.1 的雙貓即時對弈五子棋。保留原版 540×540 經典雙欄大窗，同時新增「純棋盤迷你模式」（最低可縮至 220×248 並附「返回正常」按鈕）、快捷隱藏視窗（預設 Alt+H，自動保存單人進度並保留桌寵掛件一鍵續盤）、老闆鍵便籤偽裝（預設 Esc）及全部 6 項鍵位自由客製與恢復預設；內建木紋/低調灰白雙配色、貼貓 Dock 輪次掛件、黑方連珠禁手、真實 2D/3D 頭像與手臂 1:1 落子、4 種安全快捷氣泡與單人 AI 陪練。",
+    "en-US": "Real-time dual-cat Gomoku contributed by YuanXia (PR #323) and upgraded for KuroCat Skills API v3.1 (\u000bisit.coop). Preserves the classic 540x540 layout while adding Board-Only mini mode (down to 220x248 with 1-click Normal return), instant Quick Hide window hotkey (default Alt+H; saves solo board & leaves a discreet cat Dock pill for 1-click resume), Boss-Key Work Notes disguise (default Esc; keeps co-op alive & auto-mutes), and a two-tab Settings dialog for customizing/resetting all 6 hotkeys and choosing window/board size presets (Auto / Mini 240x272 / Compact 340x390 / Classic 540x540). Window size, view mode, Stealth/Wood theme, mute, coordinates, move numbers, default Renju rule, and all custom hotkeys persist automatically across every launch until you change them again. Includes 1:1 real 2D/3D/GLB avatars & paws, 4 stranger-safe emotes, hardened sync, and solo AI sparring.",
+    "ja-JP": "コミュニティ開発者 YuanXia（PR #323）による KuroCat Skills API v3.1 対応リアルタイム五目並べ。従来の 540×540 表示を維持しつつ最小 220×248 の「盤面のみモード」（ワンクリック復帰付）、クイック非表示（既定 Alt+H、自動保存＆Dock から復帰）、メモ偽装（既定 Esc）、全6種のカスタムショートカット（既定復元対応）、木目＆控えめ配色、2D/3D実キャラ腕1:1着手、連珠禁じ手、ソロAI練習を搭載。",
+    "ko-KR": "커뮤니티 개발자 YuanXia(PR #323)의 KuroCat Skills API v3.1 실시간 두 고양이 오목. 기존 540×540 창을 유지하면서 최소 220×248 바둑판 전용 미니 모드(원클릭 복귀), 빠른 창 숨기기(기본 Alt+H, 자동 저장 및 Dock 복구), 업무 메모 위장(기본 Esc) 및 6종 전체 단축키 자유 설정/기본값 복원을 지원합니다. 원목/저자극 테마, 2D/3D 실제 팔 1:1 착수, 렌주 금수 및 AI 대련 포함.",
+    "es-ES": "Gomoku en tiempo real para dos gatos por YuanXia (PR #323) para KuroCat Skills API v3.1. Conserva la ventana 540×540 y añade modo Solo Tablero (hasta 220×248 con retorno en 1 clic), ocultado rápido (Alt+H, guarda partida y reanuda desde el Dock), camuflaje de notas (Esc) y 6 atajos totalmente personalizables o restaurables a valores por defecto.",
+    "pt-BR": "Gomoku em tempo real de dois gatos por YuanXia (PR #323) para KuroCat Skills API v3.1. Mantém a janela 540×540 e traz modo Só Tabuleiro (até 220×248 com retorno em 1 clique), ocultação rápida (Alt+H, salva partida e retoma pelo Dock), disfarce de notas (Esc) e 6 atalhos totalmente personalizáveis ou restauráveis ao padrão.",
+    "ru-RU": "Гомоку для двух котов от YuanXia (PR #323) для KuroCat Skills API v3.1. Сохраняет окно 540×540 и добавляет мини-режим «Только доска» (до 220×248 с возвратом в 1 клик), быстрое скрытие окна (Alt+H с сохранением и возвратом из Dock), маскировку под заметки (Esc) и полную настройку/сброс 6 горячих клавиш.",
+    "de-DE": "Echtzeit-Gomoku für zwei Katzen von YuanXia (PR #323) für KuroCat Skills API v3.1. Behält das 540×540-Fenster bei und ergänzt Nur-Brett-Minimodus (bis 220×248 mit 1-Klick-Rückkehr), Schnell-Verstecken (Alt+H, speichert Spielstand & Dock-Wiederherstellung), Notizen-Tarnung (Esc) und 6 frei anpassbare/zurücksetzbare Hotkeys."
   },
   "privacyNote": {
-    "zh-CN": "沙箱内零直连外网；联机落子、悬停坐标与快捷表情短标识仅经 KuroCat 宿主安全中继发往当前串门好友，陌生人房间全程零自由文本，战绩仅存于本地隔离存储。",
-    "zh-TW": "沙箱內零直連外網；聯機落子、懸停座標與快捷表情短標識僅經 KuroCat 宿主安全中繼傳給當前串門好友，陌生人房間全程零自由文字，戰績僅存於本機隔離儲存。",
-    "en-US": "Zero direct network access in sandbox. Moves, hover coordinates, and short ASCII emote IDs are relayed strictly through the KuroCat host to your current Visit peer with zero free text in stranger rooms. Win/loss stats stay in local isolated storage.",
-    "ja-JP": "サンドボックス内からの直接通信なし。着手・狙い座標・短い英字スタンプIDのみホスト安全リレー経由で同室フレンドへ送信され、戦績はローカル隔離ストレージにのみ保存されます。",
-    "ko-KR": "샌드박스 내 직접 네트워크 통신 없음. 착수 좌표와 짧은 ASCII 이모트 ID만 호스트 안전 중계로 현재 방 상대에게 전달되며 전적은 로컬 격리 저장소에만 보관됩니다.",
-    "es-ES": "Sin acceso directo a red en el sandbox. Solo se retransmiten jugadas, coordenadas e IDs ASCII de gestos mediante el host al amigo en sala; el historial queda en almacenamiento local aislado.",
-    "pt-BR": "Sem acesso direto à rede no sandbox. Apenas jogadas, coordenadas e IDs ASCII curtos são retransmitidos via host ao amigo na sala; o placar fica no armazenamento local isolado.",
-    "ru-RU": "Прямой доступ к сети отключён. Через безопасный ретранслятор хоста передаются только координаты ходов и короткие ASCII-коды эмоций; статистика хранится локально.",
-    "de-DE": "Kein direkter Netzwerkzugriff in der Sandbox. Über das Host-Relay werden nur Zugkoordinaten und kurze ASCII-Emote-IDs an den Raum-Partner gesendet; Statistiken bleiben lokal."
+    "zh-CN": "沙箱内零直连外网，不申请全局键盘/鼠标监听或剪贴板权限；联机落子、悬停坐标与快捷表情短标识仅经 KuroCat 宿主安全中继发往当前串门好友，陌生人房间全程零自由文本，战绩仅存于本地隔离存储。",
+    "zh-TW": "沙箱內零直連外網，不申請全域鍵盤/滑鼠監聽或剪貼簿權限；聯機落子、懸停座標與快捷表情短標識僅經 KuroCat 宿主安全中繼傳給當前串門好友，陌生人房間全程零自由文字，戰績僅存於本機隔離儲存。",
+    "en-US": "Zero direct network access in sandbox; no global keyboard/mouse hooks and no clipboard access. Only move/hover coordinates and short ASCII emote IDs are relayed through the KuroCat host to your current Visit peer (zero free text in stranger rooms); W/L stats stay in local isolated storage.",
+    "ja-JP": "サンドボックス内からの直接通信なし。グローバルなキー/マウス監視やクリップボード権限は一切要求しません。着手・狙い座標・短い英字スタンプIDのみホスト安全リレー経由で同室フレンドへ送信され、戦績はローカル隔離ストレージのみに保存されます。",
+    "ko-KR": "샌드박스 내 직접 네트워크 통신 없음. 전역 키보드/마우스 감시나 클립보드 권한을 요청하지 않습니다. 착수 좌표와 짧은 ASCII 이모트 ID만 호스트 안전 중계로 전달되며 전적은 로컬 격리 저장소에만 보관됩니다.",
+    "es-ES": "Sin acceso directo a red en el sandbox ni lectura global de teclado, ratón o portapapeles. Solo se retransmiten jugadas, coordenadas e IDs ASCII mediante el host al amigo en sala (sin texto libre con desconocidos); el historial se guarda solo localmente.",
+    "pt-BR": "Sem acesso direto à rede no sandbox e sem captura global de teclado, mouse ou área de transferência. Apenas jogadas, coordenadas e IDs ASCII curtos são retransmitidos via host ao amigo na sala (sem texto livre com desconhecidos); o placar fica apenas no armazenamento local.",
+    "ru-RU": "Прямой доступ к сети отключён; глобальный перехват клавиатуры/мыши и чтение буфера обмена не запрашиваются. Через хост-ретранслятор передаются только координаты ходов и короткие ASCII-коды эмоций (без свободного текста с незнакомцами); статистика хранится локально.",
+    "de-DE": "Kein direkter Netzwerkzugriff in der Sandbox, keine globalen Tastatur-/Maus-Hooks und kein Zugriff auf die Zwischenablage. Über das Host-Relay werden nur Zugkoordinaten und kurze ASCII-Emote-IDs gesendet (kein Freitext in Fremdräumen); Statistiken bleiben lokal."
   }
 }

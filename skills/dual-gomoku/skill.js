@@ -1,15 +1,15 @@
 /**
  * Dual-Cat Gomoku (双猫五子棋 · KCS-DUAL-GOMOKU)
- * Community contribution by @YuanXia119 (KuroCat PR #323),
- * bridged to KuroCat Skills API v3 (`visit.coop`, `pet.react`, `pet.meta`, `storage.local`).
+ * Community contribution by YuanXia (https://github.com/YuanXia119, KuroCat PR #323),
+ * bridged to KuroCat Skills API v3.1 (`visit.coop`, `pet.react`, `pet.meta`, `storage.local`).
  *
  * Features:
  * - Warm Kaya wood 15x15 canvas board with star points, coordinates, move numbers & pulse ripple
  * - Optional Renju forbidden-move checker (三三 / 四四 / 长连) with red X hover indicator
- * - Custom-skin SVG cat avatars with dynamic moods & 4 quick cat-speech bubbles
- * - 90ms real-time peer hover aim ring, deadlock-free undo/rematch negotiation, resign & compact state resync
+ * - Live 2D/3D pet portraits & 1:1 real arm/paw stone placement with custom-skin SVG fallback
+ * - 90ms real-time peer hover aim ring, deadlock-free undo/rematch negotiation, hardened resign & state resync
  * - Stranger-room safe wire payloads (short ASCII tokens only, compact integer move sync < 1 KB)
- * - Built-in AI sparring partner, Web Audio stone clack sounds & local W/L stats persistence
+ * - Bilingual zh-CN / en-US UI, minimal permissions (zero global input/clipboard hooks), AI sparring & local W/L stats
  */
 (function () {
   'use strict';
@@ -18,6 +18,24 @@
   var EMPTY = 0;
   var BLACK = 1;
   var WHITE = 2;
+  var MAX_ROUND_SEQ = 9999;
+  var MAX_SCORE = 9999;
+  var MAX_PAW_CACHE = 8;
+
+  var RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,\s*[A-Za-z0-9+/][A-Za-z0-9+/=\s]*$/i;
+  function isSafeImageDataUrl(url) {
+    return typeof url === 'string' && url.length > 0 && url.length < 350000 && RASTER_DATA_URL_RE.test(url);
+  }
+
+  var uiLang = 'zh';
+  function setUiLocale(rawLocale) {
+    if (typeof rawLocale === 'string' && rawLocale.trim()) {
+      uiLang = /^zh/i.test(rawLocale.trim()) ? 'zh' : 'en';
+    }
+  }
+  function tr(zhText, enText) {
+    return uiLang === 'en' ? enText : zhText;
+  }
 
   var DIRS = [
     [0, 1],
@@ -36,15 +54,20 @@
   ];
 
   var QUICK_EMOTES = [
-    { id: 'hi', label: '👋 请多指教', text: '👋 请多指教喵~', mood: 'happy' },
-    { id: 'think', label: '🤔 让我想想', text: '🤔 这手有点东西，让我想想…', mood: 'think' },
-    { id: 'nice', label: '✨ 好棋！', text: '✨ 哇，这步棋下得真妙！', mood: 'surprised' },
-    { id: 'gg', label: '🐾 承让啦', text: '🐾 嘿嘿，承让承让~', mood: 'happy' },
+    { id: 'hi', icon: '👋', label: '👋 请多指教', shortLabel: '请多指教', labelEn: '👋 Good luck', shortLabelEn: 'Good luck', text: '👋 请多指教喵~', textEn: '👋 Good luck, meow~', mood: 'happy' },
+    { id: 'think', icon: '🤔', label: '🤔 让我想想', shortLabel: '让我想想', labelEn: '🤔 Thinking…', shortLabelEn: 'Thinking…', text: '🤔 这手有点东西，让我想想…', textEn: '🤔 Tricky move, let me think…', mood: 'think' },
+    { id: 'nice', icon: '✨', label: '✨ 好棋！', shortLabel: '好棋！', labelEn: '✨ Nice move!', shortLabelEn: 'Nice move!', text: '✨ 哇，这步棋下得真妙！', textEn: '✨ Whoa, brilliant move!', mood: 'surprised' },
+    { id: 'gg', icon: '🐾', label: '🐾 承让啦', shortLabel: '承让啦', labelEn: '🐾 Good game', shortLabelEn: 'Good game', text: '🐾 嘿嘿，承让承让~', textEn: '🐾 Hehe, good game~', mood: 'happy' },
   ];
 
-  var EMOTE_BY_ID = {};
+  var EMOTE_BY_ID = Object.create(null);
   for (var ei = 0; ei < QUICK_EMOTES.length; ei++) {
     EMOTE_BY_ID[QUICK_EMOTES[ei].id] = QUICK_EMOTES[ei];
+  }
+
+  function getQuickEmoteById(rawId) {
+    if (typeof rawId !== 'string') return null;
+    return Object.prototype.hasOwnProperty.call(EMOTE_BY_ID, rawId) ? EMOTE_BY_ID[rawId] : null;
   }
 
   // Inline breed palettes aligned with KuroCat BUILTIN_WEB_CATS
@@ -188,7 +211,80 @@
   // ===========================================================================
 
   function inBounds(r, c) {
-    return r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE;
+    return Number.isInteger(r) && Number.isInteger(c) && r >= 0 && r < BOARD_SIZE && c >= 0 && c < BOARD_SIZE;
+  }
+
+  function sanitizeStateMoves(rawCompact, rawMoves) {
+    var parsed = [];
+    var maxLen = BOARD_SIZE * BOARD_SIZE;
+    var seen = new Uint8Array(maxLen);
+    if (Array.isArray(rawCompact)) {
+      var n1 = Math.min(rawCompact.length, maxLen);
+      for (var mi = 0; mi < n1; mi++) {
+        var code = Number(rawCompact[mi]);
+        if (!Number.isInteger(code) || code < 0 || code >= maxLen || seen[code]) continue;
+        seen[code] = 1;
+        parsed.push({ r: Math.floor(code / BOARD_SIZE), c: code % BOARD_SIZE, color: parsed.length % 2 === 0 ? BLACK : WHITE });
+      }
+    } else if (Array.isArray(rawMoves)) {
+      var n2 = Math.min(rawMoves.length, maxLen);
+      for (var mj = 0; mj < n2; mj++) {
+        var item = rawMoves[mj];
+        if (!item || typeof item !== 'object') continue;
+        var pr = Number(item.r);
+        var pc = Number(item.c);
+        if (!inBounds(pr, pc)) continue;
+        var idx = pr * BOARD_SIZE + pc;
+        if (seen[idx]) continue;
+        seen[idx] = 1;
+        parsed.push({ r: pr, c: pc, color: parsed.length % 2 === 0 ? BLACK : WHITE });
+      }
+    }
+    return parsed;
+  }
+
+  function validateStateSyncMoves(rawCompact, rawMoves, renjuStrict) {
+    var maxLen = BOARD_SIZE * BOARD_SIZE;
+    var isCompact = Array.isArray(rawCompact);
+    var source = isCompact ? rawCompact : Array.isArray(rawMoves) ? rawMoves : null;
+    if (!source || source.length > maxLen) return null;
+
+    var seen = new Uint8Array(maxLen);
+    var board = createBoard();
+    var replayed = [];
+    var win = null;
+
+    for (var i = 0; i < source.length; i++) {
+      // Reject any extra moves appended after a winning 5-in-a-row
+      if (win) return null;
+      var r;
+      var c;
+      if (isCompact) {
+        var code = Number(source[i]);
+        if (!Number.isInteger(code) || code < 0 || code >= maxLen) return null;
+        r = Math.floor(code / BOARD_SIZE);
+        c = code % BOARD_SIZE;
+      } else {
+        var item = source[i];
+        if (!item || typeof item !== 'object') return null;
+        r = Number(item.r);
+        c = Number(item.c);
+        if (!inBounds(r, c)) return null;
+      }
+      var idx = r * BOARD_SIZE + c;
+      if (seen[idx] || board[r][c] !== EMPTY) return null;
+      var color = i % 2 === 0 ? BLACK : WHITE;
+      if (!isCompact && source[i].color != null && Number(source[i].color) !== color) return null;
+      if (renjuStrict && color === BLACK && checkRenjuForbidden(board, r, c)) {
+        return null;
+      }
+      seen[idx] = 1;
+      board[r][c] = color;
+      replayed.push({ r: r, c: c, color: color });
+      win = checkWinAt(board, r, c, renjuStrict);
+    }
+
+    return { moves: replayed, board: board, win: win };
   }
 
   function oppOf(c) {
@@ -348,9 +444,9 @@
     }
     board[r][c] = EMPTY;
     if (exactFive) return null;
-    if (overline) return '长连禁手';
-    if (fours >= 2) return '四四禁手';
-    if (openThrees >= 2) return '三三禁手';
+    if (overline) return tr('长连禁手', 'Overline forbidden');
+    if (fours >= 2) return tr('四四禁手', 'Double-four forbidden');
+    if (openThrees >= 2) return tr('三三禁手', 'Double-three forbidden');
     return null;
   }
 
@@ -446,10 +542,21 @@
   // 2. LIGHTWEIGHT CUSTOM-SKIN SVG CAT AVATAR RENDERER
   // ===========================================================================
 
+  var HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+  var RGB_COLOR_RE = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$/;
+
   function safeColor(raw, fallback) {
     if (!raw || typeof raw !== 'string') return fallback;
     var s = raw.trim();
-    if (/^#[0-9a-fA-F]{3,8}$/.test(s) || /^rgba?\([^)]{3,40}\)$/.test(s)) return s;
+    if (HEX_COLOR_RE.test(s)) return s;
+    var m = RGB_COLOR_RE.exec(s);
+    if (m) {
+      var r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+      var a = m[4] !== undefined ? Number(m[4]) : 1;
+      if (r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && Number.isFinite(a) && a >= 0 && a <= 1) {
+        return s;
+      }
+    }
     return fallback;
   }
 
@@ -745,8 +852,28 @@
     var pawOverlayCtx = null;
     var pawOverlayDirty = false;
     var pawStyleCache = Object.create(null);
+    var pawStyleOrder = [];
     var pawSpriteCache = Object.create(null);
+    var pawSpriteOrder = [];
     var aiTimer = null;
+    var privacyPaused = false;
+    var stealthMode = false;
+    var manualBoardOnly = false;
+    var userExitedAutoBoardOnly = false;
+    var boardOnlyActive = false;
+    var awaitingStateSync = false;
+    var lastStateSyncReqAt = 0;
+
+    function putBoundedCache(cache, order, key, value) {
+      if (!cache[key]) {
+        order.push(key);
+        while (order.length > MAX_PAW_CACHE) {
+          var evictKey = order.shift();
+          if (evictKey && evictKey !== key) delete cache[evictKey];
+        }
+      }
+      cache[key] = value;
+    }
 
     function buildFeatheredPawCanvas(img, w, h) {
       try {
@@ -776,10 +903,11 @@
       if (!isSafeImageDataUrl(dataUrl)) return null;
       if (pawSpriteCache[dataUrl]) return pawSpriteCache[dataUrl];
       var entry = { ready: false, failed: false, img: null, featherCanvas: null, w: 0, h: 0 };
-      pawSpriteCache[dataUrl] = entry;
+      putBoundedCache(pawSpriteCache, pawSpriteOrder, dataUrl, entry);
       try {
         var img = new Image();
         img.onload = function () {
+          if (!mounted) return;
           if (img.naturalWidth >= 8 && img.naturalHeight >= 8) {
             entry.img = img;
             entry.w = img.naturalWidth;
@@ -821,9 +949,9 @@
       var sh = Math.max(1, sprite.h);
 
       // True 1:1 undistorted aspect ratio sized naturally for the board grid
-      var drawH = clampNum(step * 4.5, 100, 146);
+      var drawH = clampNum(step * 4.4, 58, 146);
       var rawW = drawH * (sw / sh);
-      var drawW = clampNum(rawW, 42, 128);
+      var drawW = clampNum(rawW, 26, 128);
       if (drawW !== rawW) {
         drawH = drawW * (sh / sw);
       }
@@ -844,8 +972,8 @@
       // 1) Soft realistic cast shadow underneath hand & stone (tightens as lift -> 0)
       g.save();
       var shAlpha = clampNum(0.24 - liftNorm * 0.11, 0.10, 0.25);
-      var shRx = clampNum(drawW * 0.36, 15, 34) * (1 + liftNorm * 0.26);
-      var shRy = clampNum(drawW * 0.22, 10, 22) * (1 + liftNorm * 0.24);
+      var shRx = clampNum(drawW * 0.36, 9, 34) * (1 + liftNorm * 0.26);
+      var shRy = clampNum(drawW * 0.22, 6, 22) * (1 + liftNorm * 0.24);
       var shCx = groundX + 2.2 + lift * 0.26;
       var shCy = groundY + 3.2 + lift * 0.42;
       g.translate(shCx, shCy);
@@ -895,9 +1023,7 @@
     var PAW_RETRACT_MS = 215;
     var PAW_TOTAL_MS = PAW_REACH_MS + PAW_HOLD_MS + PAW_RETRACT_MS;
 
-    function isSafeImageDataUrl(url) {
-      return typeof url === 'string' && url.indexOf('data:image/') === 0 && url.length < 350000;
-    }
+    // Uses top-level raster-only isSafeImageDataUrl()
 
     function clampNum(v, lo, hi) {
       return v < lo ? lo : v > hi ? hi : v;
@@ -1032,10 +1158,11 @@
         hasCuff: false,
         isTuxedoPhoto: false,
       };
-      pawStyleCache[dataUrl] = entry;
+      putBoundedCache(pawStyleCache, pawStyleOrder, dataUrl, entry);
       try {
         var img = new Image();
         img.onload = function () {
+          if (!mounted) return;
           try {
             var S = 32;
             var c = document.createElement('canvas');
@@ -1352,6 +1479,43 @@
 
     function drawStoneAt(g, cx, cy, stoneR, color, lifted) {
       g.save();
+      if (stealthMode) {
+        g.shadowColor = lifted ? 'rgba(15, 23, 42, 0.12)' : 'rgba(15, 23, 42, 0.14)';
+        g.shadowBlur = lifted ? 5 : 2;
+        g.shadowOffsetX = lifted ? 2 : 0.6;
+        g.shadowOffsetY = lifted ? 3.5 : 1.0;
+        var stg = g.createRadialGradient(
+          cx - stoneR * 0.28,
+          cy - stoneR * 0.28,
+          stoneR * 0.1,
+          cx,
+          cy,
+          stoneR,
+        );
+        if (color === BLACK) {
+          stg.addColorStop(0, '#5a6678');
+          stg.addColorStop(0.65, '#3b4453');
+          stg.addColorStop(1, '#2a323f');
+        } else {
+          stg.addColorStop(0, '#ffffff');
+          stg.addColorStop(0.75, '#f6f8fa');
+          stg.addColorStop(1, '#e2e8f0');
+        }
+        g.beginPath();
+        g.arc(cx, cy, stoneR, 0, Math.PI * 2);
+        g.fillStyle = stg;
+        g.fill();
+        g.restore();
+
+        if (color === WHITE) {
+          g.beginPath();
+          g.arc(cx, cy, stoneR, 0, Math.PI * 2);
+          g.strokeStyle = 'rgba(100, 116, 139, 0.58)';
+          g.lineWidth = 0.9;
+          g.stroke();
+        }
+        return;
+      }
       g.shadowColor = lifted ? 'rgba(25, 14, 4, 0.22)' : 'rgba(30, 18, 6, 0.34)';
       g.shadowBlur = lifted ? 8 : 3.5;
       g.shadowOffsetX = lifted ? 3 : 1;
@@ -2328,10 +2492,10 @@
     }
 
     function scheduleAnimFrame() {
-      if (!mounted || animRafId !== null) return;
+      if (!mounted || privacyPaused || animRafId !== null) return;
       animRafId = window.requestAnimationFrame(function () {
         animRafId = null;
-        if (!mounted) return;
+        if (!mounted || privacyPaused) return;
         var frameNow = performance.now();
         drawBoard(frameNow);
         drawPawOverlay(frameNow);
@@ -2343,7 +2507,7 @@
 
     function drawPawOverlay(frameNow) {
       if (!pawOverlayCanvas || !pawOverlayCtx) return;
-      if (!pawAnim || !canvas) {
+      if (privacyPaused || !pawAnim || !canvas) {
         if (pawOverlayDirty) clearPawOverlay();
         return;
       }
@@ -2363,7 +2527,8 @@
       var canvasRect = canvas.getBoundingClientRect();
       var step = m.step;
       var stoneR = step * 0.44;
-      var pawR = clampNum(step * 0.90, 17.5, 24.0);
+      var pawR = clampNum(step * 0.88, 10.5, 24.0);
+      var motionScale = clampNum(step / 20, 0.55, 1.15);
 
       // Measure target intersection (tx, ty) dynamically in full-window viewport coordinates
       var tx = canvasRect.left + m.pad + pawAnim.c * step;
@@ -2390,8 +2555,8 @@
         var easeIn = 1 - Math.pow(1 - u, 3);
         var alphaU = clampNum(u / 0.35, 0, 1);
         alpha = 1 - Math.pow(1 - alphaU, 3);
-        slide = 46 * (1 - easeIn);
-        lift = 22 * (1 - easeIn);
+        slide = 46 * motionScale * (1 - easeIn);
+        lift = 22 * motionScale * (1 - easeIn);
         beanPeek = Math.sin(u * Math.PI) * 0.14;
         holdingStone = true;
       } else if (pElapsed < PAW_REACH_MS + PAW_HOLD_MS) {
@@ -2404,10 +2569,13 @@
       } else {
         var rU = clampNum((pElapsed - PAW_REACH_MS - PAW_HOLD_MS) / PAW_RETRACT_MS, 0, 1);
         var easeBack = rU < 0.5 ? 2 * rU * rU : 1 - Math.pow(-2 * rU + 2, 2) / 2;
-        lift = 20 * easeBack;
-        slide = 30 * easeBack;
+        lift = 20 * motionScale * easeBack;
+        slide = 30 * motionScale * easeBack;
         alpha = clampNum(1 - easeBack, 0, 1);
         beanPeek = Math.sin(clampNum(rU * 1.15, 0, 1) * Math.PI) * 0.88;
+      }
+      if (stealthMode) {
+        alpha *= 0.52;
       }
 
       var rawPawUrl = pawAnim.isSelf ? (cfg && cfg.hostPawDataUrl) : (cfg && cfg.peerPawDataUrl);
@@ -2478,6 +2646,7 @@
     var peerBubbleTimer = null;
 
     // DOM refs
+    var appEl = null;
     var mainAreaEl = null;
     var boardWrapEl = null;
     var sideEl = null;
@@ -2497,6 +2666,7 @@
     var roundSubEl = null;
     var statusTitleEl = null;
     var statusSubEl = null;
+    var compactStatusEl = null;
     var btnUndoEl = null;
     var btnResignEl = null;
     var btnRematchEl = null;
@@ -2521,15 +2691,27 @@
       return !cfg || cfg.role !== 'guest';
     }
 
-    function getSelfColor() {
+    function getSelfColorForRound(rSeq) {
       // Round 1: Host = Black, Guest = White; swaps every rematch!
-      var hostIsBlack = roundSeq % 2 === 1;
+      var hostIsBlack = rSeq % 2 === 1;
       if (isHostRole()) return hostIsBlack ? BLACK : WHITE;
       return hostIsBlack ? WHITE : BLACK;
     }
 
+    function getPeerColorForRound(rSeq) {
+      return oppOf(getSelfColorForRound(rSeq));
+    }
+
+    function getSelfColor() {
+      return getSelfColorForRound(roundSeq);
+    }
+
     function getPeerColor() {
       return oppOf(getSelfColor());
+    }
+
+    function isFreshEmptyState() {
+      return roundSeq === 1 && moves.length === 0 && selfScore === 0 && peerScore === 0 && !finished;
     }
 
     function getCurrentTurn() {
@@ -2630,18 +2812,18 @@
 
     function renderConsentBar() {
       if (!consentEl || !consentTextEl || !consentOkEl || !consentNoEl) return;
-      var peerNick = (cfg && cfg.peerNick) || '好友猫';
+      var peerNick = (cfg && cfg.peerNick) || tr('好友猫', 'Friend Cat');
       if (pendingUndoIn) {
-        consentTextEl.textContent = '↩️ ' + peerNick + ' 请求悔棋一步，是否同意？';
-        consentOkEl.textContent = '同意悔棋';
-        consentNoEl.textContent = '拒绝';
+        consentTextEl.textContent = tr('↩️ ' + peerNick + ' 请求悔棋一步，是否同意？', '↩️ ' + peerNick + ' requests an undo. Accept?');
+        consentOkEl.textContent = tr('同意悔棋', 'Accept');
+        consentNoEl.textContent = tr('拒绝', 'Decline');
         consentEl.classList.remove('hidden');
         return;
       }
       if (pendingRematchIn) {
-        consentTextEl.textContent = '🔄 ' + peerNick + ' 邀请换先再来一局！';
-        consentOkEl.textContent = '再来一局';
-        consentNoEl.textContent = '稍等';
+        consentTextEl.textContent = tr('🔄 ' + peerNick + ' 邀请换先再来一局！', '🔄 ' + peerNick + ' invites you to a rematch!');
+        consentOkEl.textContent = tr('再来一局', 'Rematch');
+        consentNoEl.textContent = tr('稍等', 'Later');
         consentEl.classList.remove('hidden');
         return;
       }
@@ -2650,20 +2832,73 @@
 
     function layoutBoardBox() {
       if (!mainAreaEl || !boardWrapEl) return;
+      var hostEl = appEl || document.getElementById('dg-app');
+      var explicitW = hostEl && hostEl.style && hostEl.style.width ? parseInt(hostEl.style.width, 10) : 0;
+      var explicitH = hostEl && hostEl.style && hostEl.style.height ? parseInt(hostEl.style.height, 10) : 0;
+      var vw = explicitW > 0 ? explicitW : (hostEl && hostEl.clientWidth) || window.innerWidth || 540;
+      var vh = explicitH > 0 ? explicitH : (hostEl && hostEl.clientHeight) || window.innerHeight || 540;
+      var isSmallWin = vw < 430 || vh < 410;
+      if (!isSmallWin) {
+        userExitedAutoBoardOnly = false;
+      }
+      var nextBoardOnly = manualBoardOnly || (isSmallWin && !userExitedAutoBoardOnly);
+      boardOnlyActive = nextBoardOnly;
+      var isWide = !nextBoardOnly && vw >= 475 && vh >= 370;
+      var isCompact = !nextBoardOnly && !isWide;
+      var isMicro = isCompact && (vw <= 315 || vh <= 365);
+
+      if (hostEl) {
+        hostEl.classList.toggle('dg-board-only', nextBoardOnly);
+        hostEl.classList.toggle('dg-compact', isCompact);
+        hostEl.classList.toggle('dg-micro', isMicro);
+      }
+
       var areaRect = mainAreaEl.getBoundingClientRect();
-      var sideW = sideEl ? sideEl.getBoundingClientRect().width : 150;
-      var gap = areaRect.width < 460 ? 7 : 10;
-      var availW = Math.max(200, Math.floor(areaRect.width - sideW - gap));
-      var availH = Math.max(200, Math.floor(areaRect.height));
-      var sq = Math.max(200, Math.min(availW, availH));
-      boardWrapEl.style.width = sq + 'px';
-      boardWrapEl.style.height = sq + 'px';
-      if (sideEl) {
-        sideEl.style.maxHeight = Math.max(260, sq) + 'px';
+      var sq;
+      if (nextBoardOnly) {
+        var boW = Math.max(140, Math.floor(areaRect.width));
+        var boH = Math.max(140, Math.floor(areaRect.height));
+        sq = Math.max(140, Math.min(boW, boH));
+        boardWrapEl.style.width = sq + 'px';
+        boardWrapEl.style.height = sq + 'px';
+        if (sideEl) {
+          sideEl.style.maxHeight = '';
+        }
+      } else if (isCompact) {
+        var sideH = sideEl ? Math.ceil(sideEl.getBoundingClientRect().height || (isMicro ? 22 : 26)) : 24;
+        var gapV = isMicro ? 3 : 4;
+        var availW = Math.max(144, Math.floor(areaRect.width));
+        var availH = Math.max(144, Math.floor(areaRect.height - sideH - gapV));
+        sq = Math.max(144, Math.min(availW, availH));
+        boardWrapEl.style.width = sq + 'px';
+        boardWrapEl.style.height = sq + 'px';
+        if (sideEl) {
+          sideEl.style.maxHeight = '';
+        }
+      } else {
+        var sideW = sideEl ? Math.ceil(sideEl.getBoundingClientRect().width || 148) : 148;
+        var gapH = 10;
+        var wideW = Math.max(180, Math.floor(areaRect.width - sideW - gapH));
+        var wideH = Math.max(180, Math.floor(areaRect.height));
+        sq = Math.max(180, Math.min(wideW, wideH));
+        boardWrapEl.style.width = sq + 'px';
+        boardWrapEl.style.height = sq + 'px';
+        if (sideEl) {
+          sideEl.style.maxHeight = Math.max(260, sq) + 'px';
+        }
+      }
+      if (cfg && typeof cfg.onBoardOnlyChange === 'function') {
+        cfg.onBoardOnlyChange(nextBoardOnly, isSmallWin);
       }
       syncPawOverlaySize();
       drawBoard();
       drawPawOverlay();
+    }
+
+    function setBtnIconLabel(btn, icon, label, titleText) {
+      if (!btn) return;
+      btn.innerHTML = '<span class="dg-btn-ico">' + icon + '</span><span class="dg-btn-txt">' + label + '</span>';
+      if (titleText) btn.title = titleText;
     }
 
     function renderUi() {
@@ -2672,27 +2907,28 @@
       var turn = getCurrentTurn();
       var waitingPeerNow = isWaitingPeer();
       var isMyTurn = !waitingPeerNow && !finished && turn === selfColor;
-      var peerNick = (cfg && cfg.peerNick) || (isLiveMode() || waitingPeerNow ? '好友猫' : '橘猫 AI 陪练');
+      var peerNick = (cfg && cfg.peerNick) || (isLiveMode() || waitingPeerNow ? tr('好友猫', 'Friend Cat') : tr('橘猫 AI 陪练', 'Tabby AI'));
+      var lastMv = moves.length > 0 ? moves[moves.length - 1] : null;
+      var lastCoord = lastMv ? formatCoord(lastMv.r, lastMv.c) : '';
 
-      if (selfNameEl) selfNameEl.textContent = (cfg && cfg.hostNick) || '小黑猫';
+      if (selfNameEl) selfNameEl.textContent = (cfg && cfg.hostNick) || tr('小黑猫', 'KuroCat');
       if (peerNameEl) peerNameEl.textContent = peerNick;
 
       if (selfRoleEl) {
         selfRoleEl.innerHTML =
-          '<span class="dg-stone-dot ' +
-          (selfColor === BLACK ? 'black' : 'white') +
-          '"></span>' +
-          (selfColor === BLACK ? '你执黑' : '你执白');
+          '<span class="dg-stone-dot ' + (selfColor === BLACK ? 'black' : 'white') + '"></span>' +
+          '<span class="dg-prole-txt">' + (selfColor === BLACK ? tr('你执黑', 'You · Black') : tr('你执白', 'You · White')) + '</span>';
       }
       if (peerRoleEl) {
         if (waitingPeerNow) {
-          peerRoleEl.textContent = cfg && cfg.waitingInvited ? '⏳ 等待接受邀请…' : '🟢 串门待开局';
+          peerRoleEl.innerHTML =
+            '<span class="dg-prole-txt">' +
+            (cfg && cfg.waitingInvited ? tr('⏳ 等待接受邀请…', '⏳ Waiting…') : tr('🟢 串门待开局', '🟢 Ready')) +
+            '</span>';
         } else {
           peerRoleEl.innerHTML =
-            '<span class="dg-stone-dot ' +
-            (peerColor === BLACK ? 'black' : 'white') +
-            '"></span>' +
-            (peerColor === BLACK ? '执黑' : '执白');
+            '<span class="dg-stone-dot ' + (peerColor === BLACK ? 'black' : 'white') + '"></span>' +
+            '<span class="dg-prole-txt">' + (peerColor === BLACK ? tr('执黑', 'Black') : tr('执白', 'White')) + '</span>';
         }
       }
 
@@ -2700,67 +2936,99 @@
       if (peerCardEl) peerCardEl.classList.toggle('is-turn', !waitingPeerNow && !finished && turn === peerColor);
 
       if (scoreNumEl) scoreNumEl.textContent = selfScore + ' : ' + peerScore;
-      if (roundSubEl) roundSubEl.textContent = '第 ' + roundSeq + ' 局';
+      if (roundSubEl) roundSubEl.textContent = tr('第 ' + roundSeq + ' 局', 'R' + roundSeq);
 
-      if (statusTitleEl && statusSubEl) {
-        if (waitingPeerNow) {
-          if (cfg && cfg.waitingInvited) {
-            statusTitleEl.textContent = '⏳ 等待 ' + peerNick + ' 接受邀请…';
-            statusSubEl.textContent = '对方未安装也会收到一键下载弹窗，接受后立即开局！';
-          } else {
-            statusTitleEl.textContent = '🎮 已连线 ' + peerNick + '，准备开局';
-            statusSubEl.textContent = '点右上角「邀请好友对弈」开局，或点「单人 AI」先练手';
-          }
-        } else if (finished) {
-          if (resignedBy) {
-            var iWonResign = winner === selfColor;
-            statusTitleEl.textContent = iWonResign ? '🎉 对方认输，你赢啦！' : '🏳️ 你已认输';
-            statusSubEl.textContent = '点击「换先再来」立即开启下一局！';
-          } else if (winner) {
-            var iWon = winner === selfColor;
-            statusTitleEl.textContent = iWon
-              ? '🏆 五子连珠，你赢啦！'
-              : '😿 ' + peerNick + ' 获胜';
-            statusSubEl.textContent = '共 ' + moves.length + ' 手 · 下一局自动互换黑白先手';
-          } else {
-            statusTitleEl.textContent = '🤝 满盘和棋！';
-            statusSubEl.textContent = '旗鼓相当，再来一局分高下~';
-          }
-        } else if (isMyTurn) {
-          var last1 = moves.length > 0 ? moves[moves.length - 1] : null;
-          statusTitleEl.textContent = '轮到你落子（' + (selfColor === BLACK ? '黑棋' : '白棋') + '）';
-          statusSubEl.textContent = last1
-            ? '对方刚下 ' + formatCoord(last1.r, last1.c) + '，点击棋盘落子'
-            : '黑棋先手，点击天元或任意交点开局';
+      var turnPhase = 'waiting';
+      var compactText = '';
+      if (waitingPeerNow) {
+        turnPhase = 'waiting';
+        if (cfg && cfg.waitingInvited) {
+          if (statusTitleEl) statusTitleEl.textContent = tr('⏳ 等待 ' + peerNick + ' 接受邀请…', '⏳ Waiting for ' + peerNick + '…');
+          if (statusSubEl) statusSubEl.textContent = tr('对方未安装也会收到一键下载弹窗，接受后立即开局！', 'Peer gets a 1-click install card if needed, then match starts.');
+          compactText = tr('⏳ 等待 ' + peerNick + ' 接受邀请…', '⏳ Waiting for ' + peerNick + '…');
         } else {
-          var last2 = moves.length > 0 ? moves[moves.length - 1] : null;
-          statusTitleEl.textContent = '等待 ' + peerNick + ' 落子…';
-          statusSubEl.textContent = last2
-            ? '你刚落子 ' +
-              formatCoord(last2.r, last2.c) +
-              (isLiveMode() ? '，实时同步中' : '，猫咪思考中')
-            : '等待执黑方落第一子';
+          if (statusTitleEl) statusTitleEl.textContent = tr('🎮 已连线 ' + peerNick + '，准备开局', '🎮 Connected with ' + peerNick);
+          if (statusSubEl) statusSubEl.textContent = tr('点右上角「邀请」开局，或点「AI」先练手', 'Click "Invite" above to play, or "AI" to practice.');
+          compactText = tr('🟢 点右上角「邀请」即可开局', '🟢 Click Invite to start');
         }
+      } else if (finished) {
+        if (resignedBy) {
+          var iWonResign = winner === selfColor;
+          turnPhase = iWonResign ? 'win' : 'loss';
+          if (statusTitleEl) statusTitleEl.textContent = iWonResign ? tr('🎉 对方认输，你赢啦！', '🎉 Opponent resigned — You win!') : tr('🏳️ 你已认输', '🏳️ You resigned');
+          if (statusSubEl) statusSubEl.textContent = tr('点击「换先再来」立即开启下一局！', 'Click "Rematch" to swap sides!');
+          compactText = iWonResign ? tr('🎉 对方认输 · 你赢啦', '🎉 Peer resigned · Win') : tr('🏳️ 你已认输 · 点重开换先', '🏳️ Resigned · Rematch');
+        } else if (winner) {
+          var iWon = winner === selfColor;
+          turnPhase = iWon ? 'win' : 'loss';
+          if (statusTitleEl) statusTitleEl.textContent = iWon ? tr('🏆 五子连珠，你赢啦！', '🏆 Five in a row — You win!') : tr('😿 ' + peerNick + ' 获胜', '😿 ' + peerNick + ' wins');
+          if (statusSubEl) statusSubEl.textContent = tr('共 ' + moves.length + ' 手 · 下一局自动互换黑白先手', moves.length + ' moves · Sides swap next round');
+          compactText = iWon
+            ? tr('🏆 你赢啦！(' + moves.length + '手)', '🏆 You win! (' + moves.length + 'm)')
+            : tr('😿 ' + peerNick + ' 胜 (' + moves.length + '手)', '😿 ' + peerNick + ' won');
+        } else {
+          turnPhase = 'draw';
+          if (statusTitleEl) statusTitleEl.textContent = tr('🤝 满盘和棋！', '🤝 Full board draw!');
+          if (statusSubEl) statusSubEl.textContent = tr('旗鼓相当，再来一局分高下~', 'Well matched — play a rematch!');
+          compactText = tr('🤝 满盘和棋', '🤝 Draw');
+        }
+      } else if (isMyTurn) {
+        turnPhase = 'my_turn';
+        if (statusTitleEl) statusTitleEl.textContent = tr('轮到你落子（' + (selfColor === BLACK ? '黑棋' : '白棋') + '）', 'Your turn (' + (selfColor === BLACK ? 'Black' : 'White') + ')');
+        if (statusSubEl) {
+          statusSubEl.textContent = lastMv
+            ? tr('对方刚下 ' + lastCoord + '，点击棋盘落子', 'Peer played ' + lastCoord + ' — click board')
+            : tr('黑棋先手，点击天元或任意交点开局', 'Black opens — click any intersection');
+        }
+        compactText = lastMv
+          ? tr('● 轮到你 · 对方 ' + lastCoord + ' (' + moves.length + '手)', '● Your turn · ' + lastCoord + ' (#' + moves.length + ')')
+          : tr('● 轮到你 · 黑先开局', '● Your turn · Black opens');
+      } else {
+        turnPhase = 'peer_turn';
+        if (statusTitleEl) statusTitleEl.textContent = tr('等待 ' + peerNick + ' 落子…', 'Waiting for ' + peerNick + '…');
+        if (statusSubEl) {
+          statusSubEl.textContent = lastMv
+            ? tr('你刚落子 ' + lastCoord + (isLiveMode() ? '，实时同步中' : '，猫咪思考中'), 'You played ' + lastCoord + (isLiveMode() ? ' · Syncing live' : ' · Cat thinking'))
+            : tr('等待执黑方落第一子', 'Waiting for Black opening move');
+        }
+        compactText = lastMv
+          ? tr('○ 等对方 · 上手 ' + lastCoord + ' (' + moves.length + '手)', '○ Waiting · ' + lastCoord + ' (#' + moves.length + ')')
+          : tr('○ 等待对方执黑开局…', '○ Waiting for Black…');
+      }
+
+      if (compactStatusEl) {
+        compactStatusEl.textContent = compactText;
+        compactStatusEl.title = compactText;
       }
 
       if (moveInfoEl) {
-        var lastMoveInfo = moves.length > 0 ? moves[moves.length - 1] : null;
-        moveInfoEl.textContent = lastMoveInfo
-          ? '第 ' + moves.length + ' 手 · ' + formatCoord(lastMoveInfo.r, lastMoveInfo.c)
-          : '第 0 手 · 未开局';
+        moveInfoEl.textContent = lastMv
+          ? tr('第 ' + moves.length + ' 手 · ' + lastCoord, 'Move ' + moves.length + ' · ' + lastCoord)
+          : tr('第 0 手 · 未开局', 'Move 0 · Ready');
       }
 
       if (btnUndoEl) {
         var canUndo = !waitingPeerNow && !finished && moves.length > 0 && !pendingUndoOut && !pendingUndoIn;
         btnUndoEl.disabled = !canUndo;
-        btnUndoEl.textContent = pendingUndoOut ? '等对方同意…' : '↩️ 悔棋';
+        setBtnIconLabel(
+          btnUndoEl,
+          '↩️',
+          pendingUndoOut ? tr('等同意…', 'Pending…') : tr('悔棋', 'Undo'),
+          pendingUndoOut ? tr('等待对方同意悔棋', 'Waiting for undo approval') : tr('悔棋一步', 'Undo last move'),
+        );
       }
       if (btnResignEl) {
         btnResignEl.disabled = waitingPeerNow || finished || moves.length === 0;
+        setBtnIconLabel(btnResignEl, '🏳️', tr('认输', 'Resign'), tr('本局认输', 'Resign this round'));
       }
       if (btnRematchEl) {
         btnRematchEl.disabled = waitingPeerNow || (!finished && moves.length === 0);
-        btnRematchEl.textContent = pendingRematchOut ? '等待对方接受…' : '🔄 换先再来一局';
+        setBtnIconLabel(
+          btnRematchEl,
+          '🔄',
+          pendingRematchOut ? tr('等接受…', 'Wait…') : tr('重开', 'New'),
+          pendingRematchOut ? tr('等待对方接受换先重开', 'Waiting for rematch reply') : tr('换先再来一局', 'Rematch (swap sides)'),
+        );
       }
       if (chkRenjuEl) {
         chkRenjuEl.checked = renju;
@@ -2768,6 +3036,20 @@
       }
       if (btnCoordsEl) btnCoordsEl.classList.toggle('active', showCoords);
       if (btnNumsEl) btnNumsEl.classList.toggle('active', showNums);
+
+      if (cfg && typeof cfg.onTurnStateChange === 'function') {
+        cfg.onTurnStateChange({
+          phase: turnPhase,
+          selfColor: selfColor,
+          finished: finished,
+          selfScore: selfScore,
+          peerScore: peerScore,
+          roundSeq: roundSeq,
+          moveCount: moves.length,
+          lastCoord: lastCoord,
+          peerNick: peerNick,
+        });
+      }
 
       renderConsentBar();
       drawBoard();
@@ -2778,18 +3060,20 @@
     // =========================================================================
 
     function getMetrics() {
-      if (!canvas) return { dpr: 1, size: 320, pad: 22, step: 20 };
+      if (!canvas) return { dpr: 1, size: 280, pad: 20, step: 17, effCoords: true };
       var dpr = Math.min(window.devicePixelRatio || 1, 2);
       var rect = canvas.getBoundingClientRect();
-      var cssSize = Math.max(190, Math.round(rect.width || 320));
+      var cssSize = Math.max(144, Math.round(rect.width || 280));
       var px = Math.round(cssSize * dpr);
       if (canvas.width !== px || canvas.height !== px) {
         canvas.width = px;
         canvas.height = px;
       }
-      var pad = showCoords ? cssSize * 0.072 : cssSize * 0.05;
+      // On ultra-compact micro boards (< 244px), reclaim margin so every cell stays large & easy to click
+      var effCoords = showCoords && cssSize >= 244;
+      var pad = effCoords ? cssSize * 0.072 : cssSize * 0.044;
       var step = (cssSize - pad * 2) / (BOARD_SIZE - 1);
-      return { dpr: dpr, size: cssSize, pad: pad, step: step };
+      return { dpr: dpr, size: cssSize, pad: pad, step: step, effCoords: effCoords };
     }
 
     function drawBoard(frameNow) {
@@ -2799,33 +3083,40 @@
       var size = m.size;
       var pad = m.pad;
       var step = m.step;
+      var effCoords = m.effCoords;
       var g = ctx2d;
       var board = buildBoardFromMoves(moves);
 
       g.save();
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // Warm Kaya wood surface
-      var wood = g.createLinearGradient(0, 0, size, size);
-      wood.addColorStop(0, '#f3d7a3');
-      wood.addColorStop(0.5, '#e8c17e');
-      wood.addColorStop(1, '#d6a45d');
-      g.fillStyle = wood;
-      g.fillRect(0, 0, size, size);
+      if (stealthMode) {
+        // Low-key matte paper surface for discreet office play
+        g.fillStyle = '#f8f9fb';
+        g.fillRect(0, 0, size, size);
+      } else {
+        // Warm Kaya wood surface
+        var wood = g.createLinearGradient(0, 0, size, size);
+        wood.addColorStop(0, '#f3d7a3');
+        wood.addColorStop(0.5, '#e8c17e');
+        wood.addColorStop(1, '#d6a45d');
+        g.fillStyle = wood;
+        g.fillRect(0, 0, size, size);
 
-      // Subtle wood grain
-      g.strokeStyle = 'rgba(130, 82, 26, 0.05)';
-      g.lineWidth = 1;
-      for (var y = 7; y < size; y += 10) {
-        g.beginPath();
-        g.moveTo(0, y);
-        g.bezierCurveTo(size * 0.35, y + 1.8, size * 0.65, y - 1.8, size, y);
-        g.stroke();
+        // Subtle wood grain
+        g.strokeStyle = 'rgba(130, 82, 26, 0.05)';
+        g.lineWidth = 1;
+        for (var y = 7; y < size; y += 10) {
+          g.beginPath();
+          g.moveTo(0, y);
+          g.bezierCurveTo(size * 0.35, y + 1.8, size * 0.65, y - 1.8, size, y);
+          g.stroke();
+        }
       }
 
       // Grid lines
-      g.strokeStyle = 'rgba(84, 52, 18, 0.72)';
-      g.lineWidth = 0.95;
+      g.strokeStyle = stealthMode ? 'rgba(71, 85, 105, 0.36)' : 'rgba(84, 52, 18, 0.72)';
+      g.lineWidth = size < 240 ? 0.8 : 0.95;
       for (var i = 0; i < BOARD_SIZE; i++) {
         var p = pad + i * step;
         g.beginPath();
@@ -2837,14 +3128,14 @@
         g.lineTo(p, size - pad);
         g.stroke();
       }
-      g.strokeStyle = 'rgba(84, 52, 18, 0.86)';
-      g.lineWidth = 1.4;
+      g.strokeStyle = stealthMode ? 'rgba(71, 85, 105, 0.56)' : 'rgba(84, 52, 18, 0.86)';
+      g.lineWidth = size < 240 ? 1.15 : 1.4;
       g.strokeRect(pad, pad, step * (BOARD_SIZE - 1), step * (BOARD_SIZE - 1));
 
       // Coordinates
-      if (showCoords) {
-        g.fillStyle = 'rgba(84, 52, 18, 0.76)';
-        g.font = '600 ' + Math.max(8, Math.round(step * 0.36)) + 'px Consolas, monospace';
+      if (effCoords) {
+        g.fillStyle = stealthMode ? 'rgba(100, 116, 139, 0.72)' : 'rgba(84, 52, 18, 0.76)';
+        g.font = '600 ' + Math.max(7.5, Math.round(step * 0.36)) + 'px Consolas, monospace';
         g.textAlign = 'center';
         g.textBaseline = 'middle';
         for (var ci = 0; ci < BOARD_SIZE; ci++) {
@@ -2854,12 +3145,12 @@
       }
 
       // Star points
-      g.fillStyle = '#543412';
+      g.fillStyle = stealthMode ? 'rgba(71, 85, 105, 0.58)' : '#543412';
       for (var si = 0; si < STAR_POINTS.length; si++) {
         var sr = STAR_POINTS[si][0];
         var sc = STAR_POINTS[si][1];
         g.beginPath();
-        g.arc(pad + sc * step, pad + sr * step, Math.max(2.2, step * 0.11), 0, Math.PI * 2);
+        g.arc(pad + sc * step, pad + sr * step, Math.max(1.8, step * 0.11), 0, Math.PI * 2);
         g.fill();
       }
 
@@ -2868,7 +3159,7 @@
         var first = winLine[0];
         var lastCell = winLine[winLine.length - 1];
         g.save();
-        g.strokeStyle = 'rgba(245, 158, 11, 0.82)';
+        g.strokeStyle = stealthMode ? 'rgba(59, 130, 246, 0.42)' : 'rgba(245, 158, 11, 0.82)';
         g.lineWidth = step * 0.4;
         g.lineCap = 'round';
         g.beginPath();
@@ -2884,6 +3175,8 @@
       var activePawHoldingLast =
         pawAnim && nowMs - pawAnim.start < PAW_REACH_MS;
       var lastMove = moves.length > 0 ? moves[moves.length - 1] : null;
+      var lastAccent = stealthMode ? '#3b82f6' : '#ef4444';
+      var showNumsNow = showNums && step >= 12.2;
       for (var idx = 0; idx < moves.length; idx++) {
         var mv = moves[idx];
         var isLast = lastMove === mv;
@@ -2901,31 +3194,31 @@
         var cy = pad + mv.r * step;
         drawStoneAt(g, cx, cy, stoneR, mv.color, false);
 
-        if (showNums) {
+        if (showNumsNow) {
           g.fillStyle = isLast
-            ? '#fbbf24'
+            ? (stealthMode ? '#93c5fd' : '#fbbf24')
             : mv.color === BLACK
               ? 'rgba(255,255,255,0.84)'
-              : 'rgba(42,31,20,0.8)';
+              : stealthMode
+                ? 'rgba(51,65,85,0.85)'
+                : 'rgba(42,31,20,0.8)';
           var num = idx + 1;
-          g.font =
-            (isLast ? '800 ' : '600 ') +
-            Math.max(8, Math.round(stoneR * (num >= 100 ? 0.74 : 0.9))) +
-            'px Consolas, sans-serif';
+          var numPx = Math.max(7, Math.round(stoneR * (num >= 100 ? 0.72 : 0.88)));
+          g.font = (isLast ? '800 ' : '600 ') + numPx + 'px Consolas, sans-serif';
           g.textAlign = 'center';
           g.textBaseline = 'middle';
           g.fillText(String(num), cx, cy + 0.5);
         } else if (isLast) {
           g.beginPath();
-          g.arc(cx, cy, stoneR * 0.28, 0, Math.PI * 2);
-          g.fillStyle = '#ef4444';
+          g.arc(cx, cy, Math.max(1.8, stoneR * 0.28), 0, Math.PI * 2);
+          g.fillStyle = lastAccent;
           g.fill();
         }
         if (isLast) {
           g.beginPath();
-          g.arc(cx, cy, stoneR + 2, 0, Math.PI * 2);
-          g.strokeStyle = '#ef4444';
-          g.lineWidth = 1.8;
+          g.arc(cx, cy, stoneR + (size < 240 ? 1.4 : 2), 0, Math.PI * 2);
+          g.strokeStyle = lastAccent;
+          g.lineWidth = size < 240 ? 1.4 : 1.8;
           g.stroke();
         }
       }
@@ -2938,13 +3231,13 @@
         g.setLineDash([3, 3]);
         g.beginPath();
         g.arc(px, py, stoneR * 0.92, 0, Math.PI * 2);
-        g.strokeStyle = 'rgba(217, 119, 6, 0.8)';
-        g.lineWidth = 1.8;
+        g.strokeStyle = stealthMode ? 'rgba(100, 116, 139, 0.72)' : 'rgba(217, 119, 6, 0.8)';
+        g.lineWidth = 1.6;
         g.stroke();
         g.restore();
       }
 
-      // Local hover ghost stone (when it's my turn)
+      // Local hover ghost stone + precision compact crosshair (when it's my turn)
       var selfColor = getSelfColor();
       if (
         localHover &&
@@ -2955,13 +3248,25 @@
       ) {
         var hx = pad + localHover.c * step;
         var hy = pad + localHover.r * step;
+        if (size < 320) {
+          g.save();
+          g.strokeStyle = stealthMode ? 'rgba(59, 130, 246, 0.26)' : 'rgba(180, 83, 9, 0.24)';
+          g.lineWidth = 1;
+          g.beginPath();
+          g.moveTo(pad, hy);
+          g.lineTo(size - pad, hy);
+          g.moveTo(hx, pad);
+          g.lineTo(hx, size - pad);
+          g.stroke();
+          g.restore();
+        }
         var forb =
           renju && selfColor === BLACK
             ? checkRenjuForbidden(board, localHover.r, localHover.c)
             : null;
         if (forb) {
           g.strokeStyle = '#dc2626';
-          g.lineWidth = 2.2;
+          g.lineWidth = 2.0;
           var off = stoneR * 0.5;
           g.beginPath();
           g.moveTo(hx - off, hy - off);
@@ -2972,10 +3277,14 @@
         } else {
           g.beginPath();
           g.arc(hx, hy, stoneR, 0, Math.PI * 2);
-          g.fillStyle = selfColor === BLACK ? 'rgba(18,18,22,0.38)' : 'rgba(255,255,255,0.65)';
+          g.fillStyle = selfColor === BLACK
+            ? (stealthMode ? 'rgba(51,65,85,0.34)' : 'rgba(18,18,22,0.38)')
+            : 'rgba(255,255,255,0.68)';
           g.fill();
           g.strokeStyle =
-            selfColor === BLACK ? 'rgba(0,0,0,0.45)' : 'rgba(120,104,84,0.6)';
+            selfColor === BLACK
+              ? (stealthMode ? 'rgba(51,65,85,0.5)' : 'rgba(0,0,0,0.45)')
+              : (stealthMode ? 'rgba(100,116,139,0.62)' : 'rgba(120,104,84,0.6)');
           g.lineWidth = 1;
           g.stroke();
         }
@@ -2995,7 +3304,10 @@
             0,
             Math.PI * 2,
           );
-          g.strokeStyle = 'rgba(239, 68, 68, ' + ((1 - t) * 0.72).toFixed(3) + ')';
+          g.strokeStyle =
+            (stealthMode ? 'rgba(59, 130, 246, ' : 'rgba(239, 68, 68, ') +
+            ((1 - t) * (stealthMode ? 0.5 : 0.72)).toFixed(3) +
+            ')';
           g.lineWidth = 2 * (1 - t * 0.5);
           g.stroke();
           needsNextFrame = true;
@@ -3048,7 +3360,7 @@
         var forb = checkRenjuForbidden(board, r, c);
         if (forb) {
           if (!fromRemote) {
-            showAvatarBubble('self', '⛔ ' + forb + '，请换个落点！', 2400);
+            showAvatarBubble('self', tr('⛔ ' + forb + '，请换个落点！', '⛔ ' + forb + ' — pick another cell!'), 2400);
             if (audio) audio.playNotice();
           }
           return false;
@@ -3060,6 +3372,9 @@
       pendingUndoIn = false;
       pendingUndoOut = false;
       pendingUndoSeq = -1;
+      pendingRematchIn = false;
+      pendingRematchOut = false;
+      awaitingStateSync = false;
       if (fromRemote) peerHover = null;
 
       var isSelfMove = color === getSelfColor();
@@ -3083,27 +3398,27 @@
           selfScore += 1;
           setMood('self', 'happy', 6000);
           setMood('peer', 'surprised', 6000);
-          showAvatarBubble('self', '🏆 五子连珠！承让啦喵~', 3600);
+          showAvatarBubble('self', tr('🏆 五子连珠！承让啦喵~', '🏆 Five in a row! Good game~'), 3600);
           notifyGameResult('win');
         } else {
           peerScore += 1;
           setMood('peer', 'happy', 6000);
           setMood('self', 'surprised', 6000);
-          showAvatarBubble('peer', '🏆 耶！五连拿下这局！', 3600);
+          showAvatarBubble('peer', tr('🏆 耶！五连拿下这局！', '🏆 Yay! Got five in a row!'), 3600);
           notifyGameResult('loss');
         }
         if (audio) audio.playWin();
       } else if (moves.length >= BOARD_SIZE * BOARD_SIZE) {
         finished = true;
         winner = 0;
-        showAvatarBubble('self', '🤝 满盘和棋！', 3200);
+        showAvatarBubble('self', tr('🤝 满盘和棋！', '🤝 Full board draw!'), 3200);
         notifyGameResult('draw');
       } else {
         var threat = detectThreat(board, r, c, color);
         if (threat === 'open_four' || threat === 'four_three' || threat === 'double_four') {
           setMood(isSelfMove ? 'self' : 'peer', 'happy', 2600);
           setMood(isSelfMove ? 'peer' : 'self', 'surprised', 2600);
-          showAvatarBubble(isSelfMove ? 'self' : 'peer', '⚡ 杀招已出，小心接招！', 2400);
+          showAvatarBubble(isSelfMove ? 'self' : 'peer', tr('⚡ 杀招已出，小心接招！', '⚡ Strong threat — watch out!'), 2400);
         }
       }
 
@@ -3112,17 +3427,34 @@
       scheduleAnimFrame();
 
       if (!fromRemote) {
-        sendRelay({
+        var movePayload = {
           t: 'v_gomoku_move',
           round: roundSeq,
           seq: moves.length - 1,
           r: r,
           c: c,
           color: color,
-        });
+        };
+        if (moves.length === 1) {
+          movePayload.renju = renju;
+        }
+        sendRelay(movePayload);
         if (!isLiveMode() && !finished) {
           scheduleDemoAiReply();
         }
+      } else if (
+        !finished &&
+        getCurrentTurn() === getSelfColor() &&
+        cfg &&
+        typeof cfg.onRemoteTurnArrived === 'function'
+      ) {
+        cfg.onRemoteTurnArrived({
+          r: r,
+          c: c,
+          coord: formatCoord(r, c),
+          moveCount: moves.length,
+          peerNick: (cfg && cfg.peerNick) || tr('好友猫', 'Friend Cat'),
+        });
       }
       return true;
     }
@@ -3162,20 +3494,24 @@
       pendingUndoSeq = -1;
       pendingRematchIn = false;
       pendingRematchOut = false;
+      awaitingStateSync = false;
       selfMood = 'normal';
       peerMood = 'normal';
       renderAvatars();
       renderUi();
 
-      if (!isLiveMode() && getCurrentTurn() === getPeerColor()) {
+      if (!isLiveMode() && !isWaitingPeer() && getCurrentTurn() === getPeerColor()) {
         scheduleDemoAiReply();
       }
     }
 
     function performUndo(fromRemote) {
       if (moves.length === 0 || finished) return;
+      if (aiTimer !== null) {
+        window.clearTimeout(aiTimer);
+        aiTimer = null;
+      }
       if (!isLiveMode()) {
-        // Solo AI mode: pop peer reply + self move so it returns to player's turn
         var popped = moves.pop();
         if (popped && popped.color !== getSelfColor() && moves.length > 0) {
           moves.pop();
@@ -3186,13 +3522,21 @@
       pendingUndoIn = false;
       pendingUndoOut = false;
       pendingUndoSeq = -1;
+      pendingRematchIn = false;
+      pendingRematchOut = false;
+      awaitingStateSync = false;
       peerHover = null;
       pulseAnim = null;
       pawAnim = null;
       clearPawOverlay();
-      showAvatarBubble(fromRemote ? 'peer' : 'self', '↩️ 已悔棋一步~', 2200);
+      showAvatarBubble(fromRemote ? 'peer' : 'self', tr('↩️ 已悔棋一步~', '↩️ Move undone~'), 2200);
       if (audio) audio.playNotice();
       renderUi();
+
+      // Even-round solo AI opens as Black: replay opening move if undone
+      if (!isLiveMode() && !isWaitingPeer() && !finished && getCurrentTurn() === getPeerColor()) {
+        scheduleDemoAiReply();
+      }
     }
 
     function sendHoverThrottled(cell) {
@@ -3230,12 +3574,23 @@
       };
     }
 
+    function requestStateSync(force) {
+      if (!isLiveMode()) return;
+      var now = performance.now();
+      if (!force && awaitingStateSync && lastStateSyncReqAt > 0 && now - lastStateSyncReqAt < 1200) {
+        return;
+      }
+      awaitingStateSync = true;
+      lastStateSyncReqAt = now;
+      sendRelay({ t: 'v_gomoku_state_req' });
+    }
+
     function handleRemoteRelay(msg) {
       if (!mounted || !msg || typeof msg !== 'object') return;
       var t = String(msg.t || '');
 
       if (t === 'v_gomoku_exit') {
-        detachLive('🚪 好友已结束本次双猫五子棋~');
+        detachLive(tr('🚪 好友已结束本次双猫五子棋~', '🚪 Peer left the Gomoku match~'));
         if (cfg && typeof cfg.onPeerExited === 'function') {
           cfg.onPeerExited();
         }
@@ -3244,7 +3599,7 @@
 
       if (t === 'v_gomoku_hover') {
         var hRound = Number(msg.round != null ? msg.round : roundSeq);
-        if (hRound !== roundSeq) return;
+        if (!Number.isInteger(hRound) || hRound !== roundSeq) return;
         if (msg.off) {
           peerHover = null;
         } else {
@@ -3261,16 +3616,33 @@
         var seq = Number(msg.seq != null ? msg.seq : -1);
         var mr = Number(msg.r);
         var mc = Number(msg.c);
-        var color = Number(msg.color) === WHITE ? WHITE : BLACK;
+        var rawColor = Number(msg.color);
+        var color = rawColor === WHITE ? WHITE : rawColor === BLACK ? BLACK : 0;
 
+        if (!Number.isInteger(mRound) || mRound < 1 || mRound > MAX_ROUND_SEQ) return;
+        if (!Number.isInteger(seq) || seq < 0 || seq >= BOARD_SIZE * BOARD_SIZE) return;
         if (mRound > roundSeq) {
-          sendRelay({ t: 'v_gomoku_state_req' });
+          if (isFreshEmptyState() || (pendingRematchOut && mRound === roundSeq + 1)) {
+            requestStateSync(false);
+          }
           return;
         }
         if (mRound !== roundSeq) return;
         if (seq !== moves.length) {
-          sendRelay({ t: 'v_gomoku_state_req' });
+          if (
+            isFreshEmptyState() ||
+            seq === moves.length + 1 ||
+            (pendingUndoOut && seq === moves.length - 1)
+          ) {
+            requestStateSync(false);
+          }
           return;
+        }
+        // Peer can only place stones of its own assigned color on valid integer intersections
+        if (color !== getPeerColor() || !inBounds(mr, mc)) return;
+        // Align opening-move Renju rule atomically to avoid even-round toggle races
+        if (seq === 0 && moves.length === 0 && typeof msg.renju === 'boolean') {
+          renju = msg.renju;
         }
         applyMove(mr, mc, color, true);
         return;
@@ -3278,11 +3650,13 @@
 
       if (t === 'v_gomoku_rule') {
         var rRound = Number(msg.round != null ? msg.round : roundSeq);
-        if (rRound === roundSeq && moves.length === 0) {
+        if (Number.isInteger(rRound) && rRound === roundSeq && moves.length === 0) {
           renju = Boolean(msg.renju);
           showAvatarBubble(
             'peer',
-            renju ? '⚖️ 切换为黑方禁手规则' : '🎲 切换为自由无禁手规则',
+            renju
+              ? tr('⚖️ 切换为黑方禁手规则', '⚖️ Switched to Renju forbidden rules')
+              : tr('🎲 切换为自由无禁手规则', '🎲 Switched to freestyle rules'),
             2200,
           );
           renderUi();
@@ -3292,10 +3666,13 @@
 
       if (t === 'v_gomoku_undo_req') {
         var uRound = Number(msg.round != null ? msg.round : roundSeq);
-        if (uRound !== roundSeq || finished || moves.length === 0) return;
+        if (!Number.isInteger(uRound) || uRound !== roundSeq || finished || moves.length === 0) return;
         var reqSeq = Number(msg.seq != null ? msg.seq : moves.length);
+        if (!Number.isInteger(reqSeq) || reqSeq < 0) return;
         if (reqSeq !== moves.length) {
-          sendRelay({ t: 'v_gomoku_state_req' });
+          if (isFreshEmptyState() || reqSeq === moves.length + 1) {
+            requestStateSync(false);
+          }
           return;
         }
         if (pendingUndoOut) {
@@ -3313,15 +3690,15 @@
 
       if (t === 'v_gomoku_undo_res') {
         var urRound = Number(msg.round != null ? msg.round : roundSeq);
-        if (urRound !== roundSeq) return;
+        if (!Number.isInteger(urRound) || urRound !== roundSeq) return;
         var wasPending = pendingUndoOut;
         pendingUndoOut = false;
         if (msg.accepted) {
           var ackSeq = typeof msg.seq === 'number' ? msg.seq : moves.length;
-          if (!wasPending || ackSeq !== moves.length) return;
+          if (!wasPending || !Number.isInteger(ackSeq) || ackSeq !== moves.length) return;
           performUndo(false);
         } else if (wasPending) {
-          showAvatarBubble('peer', '😼 落子无悔，继续下吧~', 2400);
+          showAvatarBubble('peer', tr('😼 落子无悔，继续下吧~', '😼 No take-backs, play on~'), 2400);
           renderUi();
         }
         return;
@@ -3329,20 +3706,24 @@
 
       if (t === 'v_gomoku_resign') {
         var gRound = Number(msg.round != null ? msg.round : roundSeq);
-        if (gRound !== roundSeq || finished) return;
-        var by = Number(msg.byColor) === WHITE ? WHITE : BLACK;
+        if (!Number.isInteger(gRound) || gRound !== roundSeq || finished || moves.length === 0) return;
+        // Remote resign can only resign the peer's own side (never trust forged byColor)
+        var by = getPeerColor();
         resignedBy = by;
         finished = true;
-        winner = oppOf(by);
-        if (winner === getSelfColor()) {
-          selfScore += 1;
-          notifyGameResult('win');
-        } else {
-          peerScore += 1;
-          notifyGameResult('loss');
-        }
-        setMood('self', winner === getSelfColor() ? 'happy' : 'normal', 4000);
-        showAvatarBubble('peer', '🏳️ 这盘认输啦，下局再战！', 3200);
+        winner = getSelfColor();
+        selfScore += 1;
+        pendingUndoIn = false;
+        pendingUndoOut = false;
+        pendingUndoSeq = -1;
+        pendingRematchIn = false;
+        pendingRematchOut = false;
+        awaitingStateSync = false;
+        peerHover = null;
+        notifyGameResult('win');
+        setMood('self', 'happy', 4000);
+        setMood('peer', 'normal', 4000);
+        showAvatarBubble('peer', tr('🏳️ 这盘认输啦，下局再战！', '🏳️ I resign this round — rematch!'), 3200);
         if (audio) audio.playWin();
         renderUi();
         return;
@@ -3351,8 +3732,8 @@
       if (t === 'v_gomoku_rematch_req') {
         var nextRound = Number(msg.nextRound != null ? msg.nextRound : roundSeq + 1);
         var nextRenju = typeof msg.renju === 'boolean' ? msg.renju : renju;
-        if (nextRound <= roundSeq) {
-          // Already on this round; acknowledge without re-advancing
+        if (!Number.isInteger(nextRound) || nextRound < 1 || nextRound > MAX_ROUND_SEQ) return;
+        if (nextRound === roundSeq && roundSeq > 1 && moves.length === 0) {
           sendRelay({
             t: 'v_gomoku_rematch_res',
             accepted: true,
@@ -3361,9 +3742,12 @@
           });
           return;
         }
+        if (nextRound !== roundSeq + 1) return;
+        // Match local rematch button guard: disallow empty 0-move board swap spam
+        if (!finished && moves.length === 0) return;
         if (pendingRematchOut) {
           // Simultaneous rematch click -> accept immediately without deadlock!
-          var targetRound = Math.max(roundSeq + 1, nextRound);
+          var targetRound = roundSeq + 1;
           sendRelay({
             t: 'v_gomoku_rematch_res',
             accepted: true,
@@ -3371,7 +3755,7 @@
             renju: nextRenju,
           });
           resetForRound(targetRound, nextRenju);
-          showAvatarBubble('peer', '🔥 默契再来一局，已互换先手！', 2600);
+          showAvatarBubble('peer', tr('🔥 默契再来一局，已互换先手！', '🔥 Mutual rematch — sides swapped!'), 2600);
           return;
         }
         pendingRematchIn = true;
@@ -3383,28 +3767,29 @@
       if (t === 'v_gomoku_rematch_res') {
         var wasWaitingRematch = pendingRematchOut;
         pendingRematchOut = false;
+        if (!wasWaitingRematch) return;
         if (msg.accepted) {
           var targetR = Number(msg.nextRound != null ? msg.nextRound : roundSeq + 1);
-          if (targetR <= roundSeq) {
+          if (!Number.isInteger(targetR) || targetR !== roundSeq + 1 || targetR > MAX_ROUND_SEQ) {
             renderUi();
             return;
           }
           var nextRj = typeof msg.renju === 'boolean' ? msg.renju : renju;
           resetForRound(targetR, nextRj);
-          showAvatarBubble('peer', '🔄 新一局开始，已互换黑白！', 2600);
-        } else if (wasWaitingRematch) {
-          showAvatarBubble('peer', '稍等一下再开下一局喵~', 2200);
+          showAvatarBubble('peer', tr('🔄 新一局开始，已互换黑白！', '🔄 New round — sides swapped!'), 2600);
+        } else {
+          showAvatarBubble('peer', tr('稍等一下再开下一局喵~', 'Maybe a moment before rematch~'), 2200);
           renderUi();
         }
         return;
       }
 
       if (t === 'v_gomoku_emote') {
-        // Stranger-safe local lookup by short ASCII id only
-        var emoteId = typeof msg.id === 'string' ? msg.id : 'hi';
-        var em = EMOTE_BY_ID[emoteId] || QUICK_EMOTES[0];
+        // Stranger-safe prototype-safe whitelist lookup by short ASCII id only
+        var em = getQuickEmoteById(msg.id);
+        if (!em) return;
         setMood('peer', em.mood, 2600);
-        showAvatarBubble('peer', em.text, 2800);
+        showAvatarBubble('peer', uiLang === 'en' ? em.textEn : em.text, 2800);
         if (audio) audio.playNotice();
         return;
       }
@@ -3415,51 +3800,56 @@
       }
 
       if (t === 'v_gomoku_state_sync') {
-        var rSeq = Math.max(1, Number(msg.round != null ? msg.round : 1));
-        var parsedMoves = [];
-        if (Array.isArray(msg.m)) {
-          for (var mi = 0; mi < msg.m.length; mi++) {
-            var code = Number(msg.m[mi]);
-            if (!Number.isInteger(code) || code < 0 || code >= BOARD_SIZE * BOARD_SIZE) continue;
-            parsedMoves.push({
-              r: Math.floor(code / BOARD_SIZE),
-              c: code % BOARD_SIZE,
-              color: parsedMoves.length % 2 === 0 ? BLACK : WHITE,
-            });
-          }
-        } else if (Array.isArray(msg.moves)) {
-          for (var mj = 0; mj < msg.moves.length; mj++) {
-            var item = msg.moves[mj];
-            if (!item || typeof item !== 'object') continue;
-            var pr = Number(item.r);
-            var pc = Number(item.c);
-            if (!inBounds(pr, pc)) continue;
-            parsedMoves.push({
-              r: pr,
-              c: pc,
-              color: parsedMoves.length % 2 === 0 ? BLACK : WHITE,
-            });
-          }
-        }
+        if (!awaitingStateSync) return;
+        awaitingStateSync = false;
+
+        var rSeq = Number(msg.round != null ? msg.round : 1);
+        if (!Number.isInteger(rSeq) || rSeq < 1 || rSeq > MAX_ROUND_SEQ) return;
+        var syncRenju = Boolean(msg.renju);
+        var replayed = validateStateSyncMoves(msg.m, msg.moves, syncRenju);
+        if (!replayed) return;
+
+        var parsedMoves = replayed.moves;
+        var winSync = replayed.win;
         var incomingResign =
           Number(msg.resignedBy) === BLACK
             ? BLACK
             : Number(msg.resignedBy) === WHITE
               ? WHITE
               : 0;
-        var shouldAdopt =
-          rSeq > roundSeq ||
-          (rSeq === roundSeq && parsedMoves.length > moves.length) ||
-          (rSeq === roundSeq && parsedMoves.length === moves.length && !finished && incomingResign !== 0);
+        // Cannot both win by 5-in-a-row and resign, and cannot resign on an empty board
+        if (incomingResign !== 0 && (winSync || parsedMoves.length === 0)) return;
+        var syncFinished = Boolean(winSync || incomingResign || parsedMoves.length >= BOARD_SIZE * BOARD_SIZE);
 
-        if (shouldAdopt) {
+        if (isFreshEmptyState()) {
+          // Cross-round full reconnect restore is ONLY permitted from a brand-new empty local board
+          var hasScoreFields = msg.hostScore != null || msg.guestScore != null;
+          var hScore = hasScoreFields ? Number(msg.hostScore) : 0;
+          var gScore = hasScoreFields ? Number(msg.guestScore) : 0;
+          var maxTotalScore = syncFinished ? rSeq : rSeq - 1;
+          if (
+            !Number.isInteger(hScore) ||
+            !Number.isInteger(gScore) ||
+            hScore < 0 ||
+            hScore > MAX_SCORE ||
+            gScore < 0 ||
+            gScore > MAX_SCORE ||
+            hScore + gScore > maxTotalScore
+          ) {
+            return;
+          }
+
+          var shouldAdoptFresh =
+            rSeq > 1 ||
+            parsedMoves.length > 0 ||
+            syncFinished ||
+            (!isHostRole() && syncRenju !== renju);
+          if (!shouldAdoptFresh) return;
+
           roundSeq = rSeq;
-          renju = Boolean(msg.renju);
+          renju = syncRenju;
           moves = parsedMoves;
           resignedBy = incomingResign;
-          var bSync = buildBoardFromMoves(moves);
-          var lastM = moves.length > 0 ? moves[moves.length - 1] : null;
-          var winSync = lastM ? checkWinAt(bSync, lastM.r, lastM.c, renju) : null;
           if (resignedBy) {
             finished = true;
             winner = oppOf(resignedBy);
@@ -3473,16 +3863,87 @@
             winner = 0;
             winLine = null;
           }
-          var hScore = Number(msg.hostScore);
-          var gScore = Number(msg.guestScore);
-          if (Number.isFinite(hScore) && Number.isFinite(gScore)) {
-            selfScore = isHostRole() ? hScore : gScore;
-            peerScore = isHostRole() ? gScore : hScore;
-          }
+          selfScore = isHostRole() ? hScore : gScore;
+          peerScore = isHostRole() ? gScore : hScore;
           pendingUndoIn = false;
           pendingUndoOut = false;
+          pendingUndoSeq = -1;
           pendingRematchIn = false;
           pendingRematchOut = false;
+          peerHover = null;
+          renderUi();
+          return;
+        }
+
+        // Mid-game catch-up: NEVER overwrite local scores, NEVER jump arbitrary rounds,
+        // and NEVER let a remote peer forge self moves or self resignations.
+        if (rSeq === roundSeq + 1 && pendingRematchOut) {
+          if (incomingResign !== 0 || parsedMoves.length > 1) return;
+          if (parsedMoves.length === 1 && parsedMoves[0].color !== getPeerColorForRound(rSeq)) return;
+          resetForRound(rSeq, syncRenju);
+          if (parsedMoves.length === 1) {
+            applyMove(parsedMoves[0].r, parsedMoves[0].c, parsedMoves[0].color, true);
+          }
+          return;
+        }
+
+        if (rSeq !== roundSeq || finished) return;
+        if (moves.length > 0 && syncRenju !== renju) return;
+
+        // Dropped undo_res recovery when local side explicitly requested undo
+        if (pendingUndoOut && parsedMoves.length === moves.length - 1 && incomingResign === 0) {
+          var undoPrefixOk = true;
+          for (var ui = 0; ui < parsedMoves.length; ui++) {
+            if (
+              parsedMoves[ui].r !== moves[ui].r ||
+              parsedMoves[ui].c !== moves[ui].c ||
+              parsedMoves[ui].color !== moves[ui].color
+            ) {
+              undoPrefixOk = false;
+              break;
+            }
+          }
+          if (undoPrefixOk) {
+            performUndo(false);
+          }
+          return;
+        }
+
+        // Same-round catch-up: existing moves must be an exact prefix with at most 1 missed peer stone
+        if (parsedMoves.length < moves.length || parsedMoves.length > moves.length + 1) return;
+        for (var pi = 0; pi < moves.length; pi++) {
+          if (
+            parsedMoves[pi].r !== moves[pi].r ||
+            parsedMoves[pi].c !== moves[pi].c ||
+            parsedMoves[pi].color !== moves[pi].color
+          ) {
+            return;
+          }
+        }
+        if (incomingResign !== 0 && incomingResign !== getPeerColor()) return;
+
+        var extraMove = parsedMoves.length === moves.length + 1 ? parsedMoves[moves.length] : null;
+        if (extraMove && extraMove.color !== getPeerColor()) return;
+
+        if (extraMove) {
+          applyMove(extraMove.r, extraMove.c, extraMove.color, true);
+        }
+        if (!finished && incomingResign === getPeerColor() && moves.length > 0) {
+          resignedBy = getPeerColor();
+          finished = true;
+          winner = getSelfColor();
+          selfScore += 1;
+          pendingUndoIn = false;
+          pendingUndoOut = false;
+          pendingUndoSeq = -1;
+          pendingRematchIn = false;
+          pendingRematchOut = false;
+          peerHover = null;
+          notifyGameResult('win');
+          setMood('self', 'happy', 4000);
+          setMood('peer', 'normal', 4000);
+          showAvatarBubble('peer', tr('🏳️ 这盘认输啦，下局再战！', '🏳️ I resign this round — rematch!'), 3200);
+          if (audio) audio.playWin();
           renderUi();
         }
       }
@@ -3499,7 +3960,7 @@
 
       audio = createGomokuAudio(
         function () {
-          return Boolean(cfg && cfg.isSoundMuted && cfg.isSoundMuted());
+          return privacyPaused || Boolean(cfg && cfg.isSoundMuted && cfg.isSoundMuted());
         },
         function () {
           return cfg && cfg.getSoundVolume ? cfg.getSoundVolume() : 0.8;
@@ -3513,19 +3974,19 @@
         '  <div class="dg-player self" id="dg-self-card">' +
         '    <div class="dg-avatar" id="dg-self-avatar"></div>' +
         '    <div class="dg-pinfo">' +
-        '      <div class="dg-pname" id="dg-self-name">小黑猫</div>' +
+        '      <div class="dg-pname" id="dg-self-name">' + tr('小黑猫', 'KuroCat') + '</div>' +
         '      <div class="dg-prole" id="dg-self-role"></div>' +
         '    </div>' +
         '    <div class="dg-bubble" id="dg-self-bubble"></div>' +
         '  </div>' +
         '  <div class="dg-score-mid">' +
         '    <div class="dg-score-num" id="dg-score-num">0 : 0</div>' +
-        '    <div class="dg-round-sub" id="dg-round-sub">第 1 局</div>' +
+        '    <div class="dg-round-sub" id="dg-round-sub">' + tr('第 1 局', 'Round 1') + '</div>' +
         '  </div>' +
         '  <div class="dg-player peer" id="dg-peer-card">' +
         '    <div class="dg-avatar" id="dg-peer-avatar"></div>' +
         '    <div class="dg-pinfo">' +
-        '      <div class="dg-pname" id="dg-peer-name">橘猫 AI 陪练</div>' +
+        '      <div class="dg-pname" id="dg-peer-name">' + tr('橘猫 AI 陪练', 'Tabby AI') + '</div>' +
         '      <div class="dg-prole" id="dg-peer-role"></div>' +
         '    </div>' +
         '    <div class="dg-bubble" id="dg-peer-bubble"></div>' +
@@ -3533,39 +3994,41 @@
         '</div>' +
         '<div class="dg-main-area" id="dg-main-area">' +
         '  <div class="dg-board-wrap" id="dg-board-wrap">' +
-        '    <canvas class="dg-canvas" id="dg-canvas" width="340" height="340" aria-label="双猫五子棋棋盘"></canvas>' +
+        '    <canvas class="dg-canvas" id="dg-canvas" width="340" height="340" aria-label="' + tr('双猫五子棋棋盘', 'Dual-Cat Gomoku Board') + '"></canvas>' +
         '  </div>' +
         '  <div class="dg-side" id="dg-side">' +
         '    <div class="dg-status-box">' +
-        '      <div class="dg-status-title" id="dg-status-title">准备开局…</div>' +
-        '      <div class="dg-status-sub" id="dg-status-sub">点击棋盘落子</div>' +
+        '      <div class="dg-status-title" id="dg-status-title">' + tr('准备开局…', 'Ready…') + '</div>' +
+        '      <div class="dg-status-sub" id="dg-status-sub">' + tr('点击棋盘落子', 'Click board to place stone') + '</div>' +
         '    </div>' +
         '    <div class="dg-emotes" id="dg-emotes"></div>' +
         '    <div class="dg-view-row">' +
-        '      <button type="button" class="dg-mini-btn active" id="dg-btn-coords" title="切换坐标显示">坐标</button>' +
-        '      <button type="button" class="dg-mini-btn active" id="dg-btn-nums" title="切换手数编号">手数</button>' +
+        '      <button type="button" class="dg-mini-btn active" id="dg-btn-coords" title="' + tr('切换坐标显示', 'Toggle coordinates') + '">' + tr('坐标', 'XY') + '</button>' +
+        '      <button type="button" class="dg-mini-btn active" id="dg-btn-nums" title="' + tr('切换手数编号', 'Toggle move numbers') + '">' + tr('手数', '#') + '</button>' +
         '    </div>' +
         '    <div class="dg-actions">' +
         '      <div class="dg-act-row">' +
-        '        <button type="button" class="dg-btn" id="dg-btn-undo">↩️ 悔棋</button>' +
-        '        <button type="button" class="dg-btn danger" id="dg-btn-resign">🏳️ 认输</button>' +
+        '        <button type="button" class="dg-btn" id="dg-btn-undo"><span class="dg-btn-ico">↩️</span><span class="dg-btn-txt">' + tr('悔棋', 'Undo') + '</span></button>' +
+        '        <button type="button" class="dg-btn danger" id="dg-btn-resign"><span class="dg-btn-ico">🏳️</span><span class="dg-btn-txt">' + tr('认输', 'Resign') + '</span></button>' +
         '      </div>' +
-        '      <button type="button" class="dg-btn primary" id="dg-btn-rematch">🔄 换先再来一局</button>' +
+        '      <button type="button" class="dg-btn primary" id="dg-btn-rematch"><span class="dg-btn-ico">🔄</span><span class="dg-btn-txt">' + tr('重开', 'Rematch') + '</span></button>' +
         '    </div>' +
         '  </div>' +
         '</div>' +
         '<div class="dg-footer">' +
-        '  <label class="dg-chk">' +
+        '  <span id="dg-compact-status" class="dg-compact-status">' + tr('● 轮到你 · 黑先开局', '● Your turn · Black opens') + '</span>' +
+        '  <label class="dg-chk" title="' + tr('黑方禁手（三三/四四/长连，仅开局前可切）', 'Black Renju forbidden moves (before Move 1)') + '">' +
         '    <input type="checkbox" id="dg-chk-renju" />' +
-        '    <span>黑方禁手（三三/四四/长连）</span>' +
+        '    <span class="dg-chk-full">' + tr('黑方禁手（三三/四四/长连）', 'Black Renju (3-3 / 4-4 / 6+)') + '</span>' +
+        '    <span class="dg-chk-short">' + tr('禁手', 'Renju') + '</span>' +
         '  </label>' +
-        '  <span id="dg-move-info">第 0 手 · 未开局</span>' +
+        '  <span id="dg-move-info">' + tr('第 0 手 · 未开局', 'Move 0 · Ready') + '</span>' +
         '</div>' +
         '<div class="dg-consent hidden" id="dg-consent">' +
         '  <span id="dg-consent-text"></span>' +
         '  <div class="dg-consent-btns">' +
-        '    <button type="button" class="dg-cbtn ok" id="dg-consent-ok">同意</button>' +
-        '    <button type="button" class="dg-cbtn" id="dg-consent-no">拒绝</button>' +
+        '    <button type="button" class="dg-cbtn ok" id="dg-consent-ok">' + tr('同意', 'Accept') + '</button>' +
+        '    <button type="button" class="dg-cbtn" id="dg-consent-no">' + tr('拒绝', 'Decline') + '</button>' +
         '  </div>' +
         '</div>';
 
@@ -3574,6 +4037,7 @@
       function q(id) {
         return rootEl ? rootEl.querySelector('#' + id) : null;
       }
+      appEl = document.getElementById('dg-app');
       mainAreaEl = q('dg-main-area');
       boardWrapEl = q('dg-board-wrap');
       sideEl = q('dg-side');
@@ -3597,6 +4061,7 @@
       roundSubEl = q('dg-round-sub');
       statusTitleEl = q('dg-status-title');
       statusSubEl = q('dg-status-sub');
+      compactStatusEl = q('dg-compact-status');
       btnUndoEl = q('dg-btn-undo');
       btnResignEl = q('dg-btn-resign');
       btnRematchEl = q('dg-btn-rematch');
@@ -3612,12 +4077,18 @@
       if (btnCoordsEl) {
         btnCoordsEl.addEventListener('click', function () {
           showCoords = !showCoords;
+          if (cfg && typeof cfg.onDisplayPrefsChange === 'function') {
+            cfg.onDisplayPrefsChange({ showCoords: showCoords, showNums: showNums, renju: renju });
+          }
           renderUi();
         });
       }
       if (btnNumsEl) {
         btnNumsEl.addEventListener('click', function () {
           showNums = !showNums;
+          if (cfg && typeof cfg.onDisplayPrefsChange === 'function') {
+            cfg.onDisplayPrefsChange({ showCoords: showCoords, showNums: showNums, renju: renju });
+          }
           renderUi();
         });
       }
@@ -3630,10 +4101,13 @@
             var b = document.createElement('button');
             b.type = 'button';
             b.className = 'dg-emote-btn';
-            b.textContent = em.label;
+            b.title = uiLang === 'en' ? em.labelEn : em.label;
+            b.innerHTML =
+              '<span class="dg-em-ico">' + em.icon + '</span>' +
+              '<span class="dg-em-txt">' + (uiLang === 'en' ? em.shortLabelEn : em.shortLabel) + '</span>';
             b.addEventListener('click', function () {
               setMood('self', em.mood, 2400);
-              showAvatarBubble('self', em.text, 2600);
+              showAvatarBubble('self', uiLang === 'en' ? em.textEn : em.text, 2600);
               sendRelay({ t: 'v_gomoku_emote', id: em.id });
             });
             emotesWrap.appendChild(b);
@@ -3671,14 +4145,14 @@
             showAvatarBubble(
               'self',
               cfg && cfg.waitingInvited
-                ? '⏳ 正在等对方接受邀请，想先练手可点右上角「🤖 单人 AI」'
-                : '🎮 点右上角「邀请好友对弈」开始联机，或点「🤖 单人 AI」先练手',
+                ? tr('⏳ 正在等对方接受邀请，想先练手可点右上角「🤖 单人 AI」', '⏳ Waiting for peer — click "Solo AI" to practice.')
+                : tr('🎮 点右上角「邀请好友对弈」开始联机，或点「🤖 单人 AI」先练手', '🎮 Click "Invite Friend" above to play, or "Solo AI" to practice.'),
               2600,
             );
             return;
           }
           if (getCurrentTurn() !== getSelfColor()) {
-            showAvatarBubble('self', '还没轮到你落子喵~', 1800);
+            showAvatarBubble('self', tr('还没轮到你落子喵~', 'Not your turn yet, meow~'), 1800);
             return;
           }
           sendHoverThrottled(null);
@@ -3688,17 +4162,7 @@
 
       // Undo / Resign / Rematch / Renju
       if (btnUndoEl) {
-        btnUndoEl.addEventListener('click', function () {
-          if (finished || moves.length === 0 || pendingUndoOut || pendingUndoIn) return;
-          if (!isLiveMode()) {
-            performUndo(false);
-            return;
-          }
-          pendingUndoOut = true;
-          sendRelay({ t: 'v_gomoku_undo_req', round: roundSeq, seq: moves.length });
-          showAvatarBubble('self', '↩️ 向对方申请悔棋中…', 2200);
-          renderUi();
-        });
+        btnUndoEl.addEventListener('click', triggerUndo);
       }
 
       if (btnResignEl) {
@@ -3708,44 +4172,32 @@
           finished = true;
           winner = getPeerColor();
           peerScore += 1;
+          pendingUndoIn = false;
+          pendingUndoOut = false;
+          pendingUndoSeq = -1;
+          pendingRematchIn = false;
+          pendingRematchOut = false;
+          awaitingStateSync = false;
+          peerHover = null;
           notifyGameResult('loss');
           sendRelay({ t: 'v_gomoku_resign', round: roundSeq, byColor: resignedBy });
-          showAvatarBubble('self', '🏳️ 这局认输，换先再来！', 2800);
+          showAvatarBubble('self', tr('🏳️ 这局认输，换先再来！', '🏳️ Resigned — let us rematch!'), 2800);
           renderUi();
         });
       }
 
       if (btnRematchEl) {
-        btnRematchEl.addEventListener('click', function () {
-          if (!finished && moves.length === 0) return;
-          if (!isLiveMode()) {
-            resetForRound(roundSeq + 1, renju);
-            showAvatarBubble('self', '🔄 换先开始新一局！', 2200);
-            return;
-          }
-          if (pendingRematchIn) {
-            pendingRematchIn = false;
-            sendRelay({
-              t: 'v_gomoku_rematch_res',
-              accepted: true,
-              nextRound: roundSeq + 1,
-              renju: renju,
-            });
-            resetForRound(roundSeq + 1, renju);
-            return;
-          }
-          if (pendingRematchOut) return;
-          pendingRematchOut = true;
-          sendRelay({ t: 'v_gomoku_rematch_req', nextRound: roundSeq + 1, renju: renju });
-          showAvatarBubble('self', '🔄 邀请对方换先再来一局~', 2400);
-          renderUi();
-        });
+        btnRematchEl.addEventListener('click', triggerRematch);
       }
 
       if (chkRenjuEl) {
         chkRenjuEl.addEventListener('change', function () {
           if (moves.length > 0) return;
           renju = Boolean(chkRenjuEl && chkRenjuEl.checked);
+          awaitingStateSync = false;
+          if (cfg && typeof cfg.onDisplayPrefsChange === 'function') {
+            cfg.onDisplayPrefsChange({ showCoords: showCoords, showNums: showNums, renju: renju });
+          }
           sendRelay({ t: 'v_gomoku_rule', round: roundSeq, renju: renju });
           renderUi();
         });
@@ -3787,9 +4239,11 @@
         });
       }
 
-      // Reset session state
+      // Reset session state (preserving user's saved display preferences)
       roundSeq = 1;
-      renju = false;
+      if (typeof cfg.showCoords === 'boolean') showCoords = cfg.showCoords;
+      if (typeof cfg.showNums === 'boolean') showNums = cfg.showNums;
+      renju = !isLiveMode() && typeof cfg.initialRenju === 'boolean' ? cfg.initialRenju : false;
       moves = [];
       finished = false;
       winner = 0;
@@ -3806,16 +4260,19 @@
       pendingUndoSeq = -1;
       pendingRematchIn = false;
       pendingRematchOut = false;
+      awaitingStateSync = false;
+      lastStateSyncReqAt = 0;
       selfScore = 0;
       peerScore = 0;
       selfMood = 'normal';
       peerMood = 'normal';
 
-      if (typeof ResizeObserver === 'function' && mainAreaEl) {
+      if (typeof ResizeObserver === 'function') {
         resizeObserver = new ResizeObserver(function () {
           layoutBoardBox();
         });
-        resizeObserver.observe(mainAreaEl);
+        if (appEl) resizeObserver.observe(appEl);
+        if (mainAreaEl) resizeObserver.observe(mainAreaEl);
       }
 
       renderAvatars();
@@ -3850,6 +4307,8 @@
       pendingUndoSeq = -1;
       pendingRematchIn = false;
       pendingRematchOut = false;
+      awaitingStateSync = false;
+      lastStateSyncReqAt = 0;
       peerHover = null;
       if (noticeText) {
         showAvatarBubble('peer', noticeText, 3600);
@@ -3900,9 +4359,11 @@
         rootEl.parentNode.removeChild(rootEl);
       }
       rootEl = null;
+      appEl = null;
       mainAreaEl = null;
       boardWrapEl = null;
       sideEl = null;
+      compactStatusEl = null;
       canvas = null;
       ctx2d = null;
       pawOverlayCanvas = null;
@@ -3910,40 +4371,498 @@
       selfAvatarEl = null;
       peerAvatarEl = null;
       cfg = null;
+      pawStyleCache = Object.create(null);
+      pawStyleOrder.length = 0;
+      pawSpriteCache = Object.create(null);
+      pawSpriteOrder.length = 0;
+      awaitingStateSync = false;
+      lastStateSyncReqAt = 0;
+    }
+
+    function setPrivacyPaused(active) {
+      var next = Boolean(active);
+      if (privacyPaused === next) return;
+      privacyPaused = next;
+      if (privacyPaused) {
+        if (animRafId !== null) {
+          window.cancelAnimationFrame(animRafId);
+          animRafId = null;
+        }
+        pawAnim = null;
+        pulseAnim = null;
+        clearPawOverlay();
+      } else if (mounted) {
+        drawBoard();
+      }
+    }
+
+    function triggerUndo() {
+      if (!mounted || isWaitingPeer()) return;
+      if (finished || moves.length === 0 || pendingUndoOut || pendingUndoIn) return;
+      if (!isLiveMode()) {
+        performUndo(false);
+        return;
+      }
+      pendingUndoOut = true;
+      sendRelay({ t: 'v_gomoku_undo_req', round: roundSeq, seq: moves.length });
+      showAvatarBubble('self', tr('↩️ 向对方申请悔棋中…', '↩️ Requesting undo…'), 2200);
+      renderUi();
+    }
+
+    function exportSoloResume() {
+      if (!mounted || isLiveMode() || isWaitingPeer()) return null;
+      if (moves.length === 0 && roundSeq === 1 && selfScore === 0 && peerScore === 0 && !finished) {
+        return null;
+      }
+      var compact = [];
+      for (var i = 0; i < moves.length; i++) {
+        compact.push(moves[i].r * BOARD_SIZE + moves[i].c);
+      }
+      return {
+        v: 1,
+        roundSeq: roundSeq,
+        renju: Boolean(renju),
+        m: compact,
+        selfScore: selfScore,
+        peerScore: peerScore,
+        resignedBy: resignedBy,
+        boardOnly: Boolean(boardOnlyActive),
+        savedAt: Date.now(),
+      };
+    }
+
+    function restoreSoloResume(snap) {
+      if (!mounted || isLiveMode() || isWaitingPeer()) return false;
+      if (!snap || typeof snap !== 'object' || snap.v !== 1) return false;
+      var savedAt = Number(snap.savedAt);
+      if (!Number.isFinite(savedAt) || Date.now() - savedAt > 86400000 || savedAt > Date.now() + 60000) {
+        return false;
+      }
+      var rSeq = Number(snap.roundSeq);
+      var sScore = Number(snap.selfScore);
+      var pScore = Number(snap.peerScore);
+      if (!Number.isInteger(rSeq) || rSeq < 1 || rSeq > MAX_ROUND_SEQ) return false;
+      if (!Number.isInteger(sScore) || sScore < 0 || sScore > MAX_SCORE) return false;
+      if (!Number.isInteger(pScore) || pScore < 0 || pScore > MAX_SCORE) return false;
+      var nextRenju = Boolean(snap.renju);
+      var validated = validateStateSyncMoves(snap.m, null, nextRenju);
+      if (!validated) return false;
+
+      if (aiTimer !== null) {
+        window.clearTimeout(aiTimer);
+        aiTimer = null;
+      }
+      roundSeq = rSeq;
+      renju = nextRenju;
+      moves = validated.moves;
+      selfScore = sScore;
+      peerScore = pScore;
+      var rBy = Number(snap.resignedBy);
+      resignedBy = rBy === BLACK || rBy === WHITE ? rBy : 0;
+      winLine = validated.win ? validated.win.line : null;
+      if (validated.win) {
+        finished = true;
+        winner = validated.win.winner;
+        resignedBy = 0;
+      } else if (resignedBy && moves.length > 0) {
+        finished = true;
+        winner = oppOf(resignedBy);
+      } else if (moves.length >= BOARD_SIZE * BOARD_SIZE) {
+        finished = true;
+        winner = 0;
+      } else {
+        finished = false;
+        winner = 0;
+      }
+      localHover = null;
+      peerHover = null;
+      pendingUndoIn = false;
+      pendingUndoOut = false;
+      pendingUndoSeq = -1;
+      pendingRematchIn = false;
+      pendingRematchOut = false;
+      pulseAnim = null;
+      pawAnim = null;
+      clearPawOverlay();
+      if (snap.boardOnly) {
+        setBoardOnlyMode(true);
+      }
+      renderUi();
+      layoutBoardBox();
+      if (!finished && getCurrentTurn() === getPeerColor()) {
+        scheduleDemoAiReply();
+      }
+      return true;
+    }
+
+    function triggerRematch() {
+      if (!mounted || isWaitingPeer()) return;
+      if (!finished && moves.length === 0) return;
+      if (!isLiveMode()) {
+        resetForRound(roundSeq + 1, renju);
+        showAvatarBubble('self', tr('🔄 换先开始新一局！', '🔄 New round — sides swapped!'), 2200);
+        return;
+      }
+      if (pendingRematchIn) {
+        pendingRematchIn = false;
+        sendRelay({
+          t: 'v_gomoku_rematch_res',
+          accepted: true,
+          nextRound: roundSeq + 1,
+          renju: renju,
+        });
+        resetForRound(roundSeq + 1, renju);
+        return;
+      }
+      if (pendingRematchOut) return;
+      pendingRematchOut = true;
+      sendRelay({ t: 'v_gomoku_rematch_req', nextRound: roundSeq + 1, renju: renju });
+      showAvatarBubble('self', tr('🔄 邀请对方换先再来一局~', '🔄 Inviting peer to rematch~'), 2400);
+      renderUi();
+    }
+
+    function setStealthMode(active) {
+      var next = Boolean(active);
+      if (stealthMode === next) return;
+      stealthMode = next;
+      if (mounted) {
+        drawBoard();
+        drawPawOverlay();
+      }
+    }
+
+    function setBoardOnlyMode(active) {
+      var next = Boolean(active);
+      var hostEl = appEl || document.getElementById('dg-app');
+      var vw = (hostEl && hostEl.clientWidth) || window.innerWidth || 540;
+      var vh = (hostEl && hostEl.clientHeight) || window.innerHeight || 540;
+      var isSmallWin = vw < 430 || vh < 410;
+      if (next) {
+        manualBoardOnly = true;
+        userExitedAutoBoardOnly = false;
+      } else {
+        manualBoardOnly = false;
+        userExitedAutoBoardOnly = isSmallWin;
+      }
+      if (mounted) {
+        layoutBoardBox();
+      }
+    }
+
+    function isBoardOnlyMode() {
+      return boardOnlyActive;
+    }
+
+    function setDisplayPrefs(patch) {
+      if (!patch || typeof patch !== 'object') return;
+      if (typeof patch.showCoords === 'boolean') showCoords = patch.showCoords;
+      if (typeof patch.showNums === 'boolean') showNums = patch.showNums;
+      if (typeof patch.renju === 'boolean' && moves.length === 0) {
+        renju = patch.renju;
+        if (isLiveMode()) {
+          sendRelay({ t: 'v_gomoku_rule', round: roundSeq, renju: renju });
+        }
+      }
+      if (mounted) {
+        renderUi();
+      }
+    }
+
+    function getDisplayPrefs() {
+      return {
+        showCoords: Boolean(showCoords),
+        showNums: Boolean(showNums),
+        renju: Boolean(renju),
+        boardOnly: Boolean(boardOnlyActive),
+      };
     }
 
     return {
       mount: mount,
       unmount: unmount,
       handleRemoteRelay: handleRemoteRelay,
+      requestStateSync: requestStateSync,
       updateParticipants: updateParticipants,
       detachLive: detachLive,
       notifyBubble: notifyBubble,
       playNoticeSound: playNoticeSound,
       layoutBoardBox: layoutBoardBox,
+      setPrivacyPaused: setPrivacyPaused,
+      setStealthMode: setStealthMode,
+      setBoardOnlyMode: setBoardOnlyMode,
+      isBoardOnlyMode: isBoardOnlyMode,
+      setDisplayPrefs: setDisplayPrefs,
+      getDisplayPrefs: getDisplayPrefs,
+      triggerUndo: triggerUndo,
+      triggerRematch: triggerRematch,
+      exportSoloResume: exportSoloResume,
+      restoreSoloResume: restoreSoloResume,
+      clearPawOverlay: clearPawOverlay,
     };
   }
 
   // ===========================================================================
-  // 5. KUROCAT SKILLS API V3 BRIDGE & LIFECYCLE
+  // 5. KUROCAT SKILLS API V3.1 BRIDGE & LIFECYCLE
   // ===========================================================================
 
   var SDK = typeof window.KuroSkill !== 'undefined' ? window.KuroSkill : null;
   var STATS_STORAGE_KEY = 'dual_gomoku_stats_v1';
 
+  var dgAppEl = document.getElementById('dg-app');
   var mountEl = document.getElementById('dg-mount');
   var livePillEl = document.getElementById('dg-live-pill');
   var statsPillEl = document.getElementById('dg-stats-pill');
   var btnInviteEl = document.getElementById('dg-btn-invite');
   var btnSoloEl = document.getElementById('dg-btn-solo');
+  var btnBoardOnlyEl = document.getElementById('dg-btn-board-only');
+  var btnStealthEl = document.getElementById('dg-btn-stealth');
+  var btnBossEl = document.getElementById('dg-btn-boss');
+  var btnHideEl = document.getElementById('dg-btn-hide');
+  var btnKeysEl = document.getElementById('dg-btn-keys');
   var btnMuteEl = document.getElementById('dg-btn-mute');
+  var boDotEl = document.getElementById('dg-bo-dot');
+  var boStatusEl = document.getElementById('dg-bo-status');
+  var boRematchEl = document.getElementById('dg-bo-rematch');
+  var boStealthEl = document.getElementById('dg-bo-stealth');
+  var boKeysEl = document.getElementById('dg-bo-keys');
+  var boRestoreEl = document.getElementById('dg-bo-restore');
   var inviteBannerEl = document.getElementById('dg-invite-banner');
   var inviteTextEl = document.getElementById('dg-invite-text');
   var inviteAcceptEl = document.getElementById('dg-invite-accept');
   var inviteDeclineEl = document.getElementById('dg-invite-decline');
+  var bossCoverEl = document.getElementById('dg-boss-cover');
+  var bossTitleEl = document.getElementById('dg-boss-title');
+  var bossListEl = document.getElementById('dg-boss-list');
+  var bossFootEl = document.getElementById('dg-boss-foot');
+  var bossDotEl = document.getElementById('dg-boss-dot');
+  var bossResumeEl = document.getElementById('dg-boss-resume');
+  var keysModalEl = document.getElementById('dg-keys-modal');
+  var keysTitleEl = document.getElementById('dg-keys-title');
+  var keysCloseEl = document.getElementById('dg-keys-close');
+  var tabHotkeysEl = document.getElementById('dg-tab-hotkeys');
+  var tabPrefsEl = document.getElementById('dg-tab-prefs');
+  var paneHotkeysEl = document.getElementById('dg-pane-hotkeys');
+  var panePrefsEl = document.getElementById('dg-pane-prefs');
+  var prefSizeTitleEl = document.getElementById('dg-pref-size-title');
+  var prefSizeGroupEl = document.getElementById('dg-pref-size-group');
+  var prefSizeMetaEl = document.getElementById('dg-pref-size-meta');
+  var prefOptsTitleEl = document.getElementById('dg-pref-opts-title');
+  var prefTogglesEl = document.getElementById('dg-pref-toggles');
+  var keysHintEl = document.getElementById('dg-keys-hint');
+  var keysListEl = document.getElementById('dg-keys-list');
+  var keysFeedbackEl = document.getElementById('dg-keys-feedback');
+  var keysNoteEl = document.getElementById('dg-keys-note');
+  var keysResetAllEl = document.getElementById('dg-keys-reset-all');
+  var keysDoneEl = document.getElementById('dg-keys-done');
+
+  var SIZE_PRESETS = {
+    auto: null,
+    mini: { w: 240, h: 272, boardOnly: true },
+    compact: { w: 340, h: 390, boardOnly: false },
+    classic: { w: 540, h: 540, boardOnly: false },
+  };
+
+  var HOTKEY_CODE_RE =
+    /^(?:Escape|Space|Tab|Enter|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|Home|End|PageUp|PageDown|Insert|Numpad[0-9])$/;
+
+  var HOTKEY_DEFS = [
+    {
+      id: 'quickHide',
+      defaultKey: 'Alt+KeyH',
+      nameZh: '快捷隐藏窗口',
+      nameEn: 'Quick Hide Window',
+      descZh: '立即收起棋盘并保存进度，点桌宠挂件续盘',
+      descEn: 'Hide window instantly (saves board; click Dock to resume)',
+    },
+    {
+      id: 'bossKey',
+      defaultKey: 'Escape',
+      nameZh: '老板键伪装',
+      nameEn: 'Boss Key Disguise',
+      descZh: '一键切换工作便签遮罩并静音（联机不断线）',
+      descEn: 'Toggle Work Notes cover & mute (keeps co-op alive)',
+    },
+    {
+      id: 'boardOnly',
+      defaultKey: 'KeyB',
+      nameZh: '纯棋盘 / 正常视图',
+      nameEn: 'Board-Only / Normal',
+      descZh: '一键切换纯棋盘迷你小窗或返回正常界面',
+      descEn: 'Toggle Board-Only mini view or restore full UI',
+    },
+    {
+      id: 'stealth',
+      defaultKey: 'KeyS',
+      nameZh: '低调摸鱼配色',
+      nameEn: 'Stealth Theme',
+      descZh: '切换浅灰极简纸感与暖木棋盘',
+      descEn: 'Toggle low-key matte paper & warm wood themes',
+    },
+    {
+      id: 'undo',
+      defaultKey: 'Ctrl+KeyZ',
+      nameZh: '悔棋',
+      nameEn: 'Undo Move',
+      descZh: '单人立即悔棋，联机向对方发起悔棋请求',
+      descEn: 'Instant undo in solo, or request undo in co-op',
+    },
+    {
+      id: 'mute',
+      defaultKey: 'KeyM',
+      nameZh: '音效静音',
+      nameEn: 'Mute Sound',
+      descZh: '一键开关落子与提示音效',
+      descEn: 'Toggle stone clack & notice sounds',
+    },
+  ];
+
+  function createDefaultHotkeys() {
+    var map = Object.create(null);
+    for (var i = 0; i < HOTKEY_DEFS.length; i++) {
+      map[HOTKEY_DEFS[i].id] = HOTKEY_DEFS[i].defaultKey;
+    }
+    return map;
+  }
+
+  function sanitizeHotkeySpec(raw) {
+    if (typeof raw !== 'string') return null;
+    var trimmed = raw.trim();
+    if (!trimmed) return '';
+    var parts = trimmed.split('+');
+    var ctrl = false;
+    var alt = false;
+    var shift = false;
+    var code = '';
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i].trim();
+      if (!p) return null;
+      if (p === 'Ctrl' || p === 'Control' || p === 'Meta' || p === 'Cmd') {
+        ctrl = true;
+      } else if (p === 'Alt' || p === 'Option') {
+        alt = true;
+      } else if (p === 'Shift') {
+        shift = true;
+      } else if (!code && HOTKEY_CODE_RE.test(p)) {
+        code = p;
+      } else {
+        return null;
+      }
+    }
+    if (!code) return null;
+    return (ctrl ? 'Ctrl+' : '') + (alt ? 'Alt+' : '') + (shift ? 'Shift+' : '') + code;
+  }
+
+  function keyFallbackToCode(key) {
+    if (typeof key !== 'string' || !key) return '';
+    if (key === 'Escape' || key === 'Esc') return 'Escape';
+    if (key === ' ') return 'Space';
+    if (key === 'Tab' || key === 'Enter' || key === 'Home' || key === 'End' || key === 'PageUp' || key === 'PageDown' || key === 'Insert') {
+      return key;
+    }
+    if (key === '`' || key === '~') return 'Backquote';
+    if (key === '-' || key === '_') return 'Minus';
+    if (key === '=' || key === '+') return 'Equal';
+    if (key === '[' || key === '{') return 'BracketLeft';
+    if (key === ']' || key === '}') return 'BracketRight';
+    if (key === '\\' || key === '|') return 'Backslash';
+    if (key === ';' || key === ':') return 'Semicolon';
+    if (key === "'" || key === '"') return 'Quote';
+    if (key === ',' || key === '<') return 'Comma';
+    if (key === '.' || key === '>') return 'Period';
+    if (key === '/' || key === '?') return 'Slash';
+    if (/^[a-zA-Z]$/.test(key)) return 'Key' + key.toUpperCase();
+    if (/^[0-9]$/.test(key)) return 'Digit' + key;
+    if (/^F(?:[1-9]|1[0-2])$/.test(key)) return key;
+    if (key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight') return key;
+    return '';
+  }
+
+  function isModifierOnlyEvent(ev) {
+    var k = ev && typeof ev.key === 'string' ? ev.key : '';
+    var c = ev && typeof ev.code === 'string' ? ev.code : '';
+    if (k === 'Control' || k === 'Alt' || k === 'Shift' || k === 'Meta') return true;
+    return (
+      c === 'ControlLeft' ||
+      c === 'ControlRight' ||
+      c === 'AltLeft' ||
+      c === 'AltRight' ||
+      c === 'ShiftLeft' ||
+      c === 'ShiftRight' ||
+      c === 'MetaLeft' ||
+      c === 'MetaRight'
+    );
+  }
+
+  function normalizeKeyEvent(ev) {
+    if (!ev || isModifierOnlyEvent(ev)) return '';
+    var rawCode = typeof ev.code === 'string' && HOTKEY_CODE_RE.test(ev.code) ? ev.code : keyFallbackToCode(ev.key);
+    if (!rawCode || !HOTKEY_CODE_RE.test(rawCode)) return '';
+    var ctrl = Boolean(ev.ctrlKey || ev.metaKey);
+    var alt = Boolean(ev.altKey);
+    var shift = Boolean(ev.shiftKey);
+    return (ctrl ? 'Ctrl+' : '') + (alt ? 'Alt+' : '') + (shift ? 'Shift+' : '') + rawCode;
+  }
+
+  function formatHotkeyCode(code) {
+    if (!code) return '';
+    if (code === 'Escape') return 'Esc';
+    if (code === 'Backquote') return '`';
+    if (code === 'Space') return 'Space';
+    if (code === 'Minus') return '-';
+    if (code === 'Equal') return '=';
+    if (code === 'BracketLeft') return '[';
+    if (code === 'BracketRight') return ']';
+    if (code === 'Backslash') return '\\';
+    if (code === 'Semicolon') return ';';
+    if (code === 'Quote') return "'";
+    if (code === 'Comma') return ',';
+    if (code === 'Period') return '.';
+    if (code === 'Slash') return '/';
+    if (code === 'ArrowUp') return '↑';
+    if (code === 'ArrowDown') return '↓';
+    if (code === 'ArrowLeft') return '←';
+    if (code === 'ArrowRight') return '→';
+    if (code.indexOf('Key') === 0 && code.length === 4) return code.slice(3);
+    if (code.indexOf('Digit') === 0 && code.length === 6) return code.slice(5);
+    if (code.indexOf('Numpad') === 0) return 'Num' + code.slice(6);
+    return code;
+  }
+
+  function formatHotkeyLabel(spec) {
+    if (!spec) return tr('未设置', 'Unbound');
+    var parts = spec.split('+');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (p === 'Ctrl' || p === 'Alt' || p === 'Shift') {
+        out.push(p);
+      } else {
+        out.push(formatHotkeyCode(p));
+      }
+    }
+    return out.join(' + ');
+  }
+
+  function getHotkeyDef(id) {
+    for (var i = 0; i < HOTKEY_DEFS.length; i++) {
+      if (HOTKEY_DEFS[i].id === id) return HOTKEY_DEFS[i];
+    }
+    return null;
+  }
+
+  function getHotkeyActionName(id) {
+    var def = getHotkeyDef(id);
+    if (!def) return id;
+    return uiLang === 'en' ? def.nameEn : def.nameZh;
+  }
+
+  function getHotkeyHintSuffix(id) {
+    var spec = hotkeys[id];
+    return spec ? ' (' + formatHotkeyLabel(spec) + ')' : '';
+  }
 
   var mod = createDualGomokuModule();
-  var hostNick = '小黑猫';
+  var hostNick = '';
   var hostBreed = 'black';
   var hostAvatarDataUrl = '';
   var hostPawDataUrl = '';
@@ -3953,53 +4872,947 @@
   var waitingInvite = false;
   var userChoseSolo = false;
   var soundMuted = false;
-  var stats = { wins: 0, losses: 0, draws: 0, muted: false };
+  var stealthMode = false;
+  var prefBoardOnly = false;
+  var prefShowCoords = true;
+  var prefShowNums = true;
+  var prefRenju = false;
+  var prefSizePreset = 'auto';
+  var savedWinSize = null;
+  var prefsLoaded = false;
+  var lastViewportW = 0;
+  var lastViewportH = 0;
+  var resizeSaveTimer = null;
+  var bossDisguised = false;
+  var quickHiding = false;
+  var keysModalOpen = false;
+  var activeSettingsTab = 'hotkeys';
+  var recordingActionId = '';
+  var keysFeedbackText = '';
+  var hotkeys = createDefaultHotkeys();
+  var pendingSoloResume = null;
+  var boardOnlySmallWin = false;
+  var lastTurnState = null;
+  var lastDockKey = '';
+  var lastTurnBubbleAt = 0;
+  var stats = { wins: 0, losses: 0, draws: 0, muted: false, stealth: false };
+
+  function getEffectiveHostNick() {
+    return hostNick || tr('小黑猫', 'KuroCat');
+  }
+
+  function syncBossCoverLocale() {
+    if (bossTitleEl) bossTitleEl.textContent = tr('今日待办清单', 'Daily Work Notes');
+    if (bossFootEl) bossFootEl.textContent = tr('本地草稿 · 已自动保存', 'Local draft · Auto-saved');
+    if (bossListEl) {
+      var spans = bossListEl.querySelectorAll('span');
+      var items =
+        uiLang === 'en'
+          ? [
+              'Sync weekly spec updates & API fields',
+              'Review regression cases & edge notes',
+              'Double-check release checklist & config',
+              'Follow up cross-team review timeline',
+            ]
+          : [
+              '核对本周需求文档与接口字段',
+              '整理回归测试用例与边界说明',
+              '复核发布前检查清单与配置项',
+              '同步跨组评审纪要并更新排期',
+            ];
+      for (var bi = 0; bi < spans.length && bi < items.length; bi++) {
+        spans[bi].textContent = items[bi];
+      }
+    }
+  }
+
+  function syncBoardOnlyBar(state) {
+    var s = state || lastTurnState;
+    if (boDotEl && s) {
+      boDotEl.className = 'dg-stone-dot ' + (s.selfColor === WHITE ? 'white' : 'black') + (s.phase === 'my_turn' ? ' is-my-turn' : '');
+    }
+    if (boRematchEl && s) {
+      boRematchEl.classList.toggle('hidden', !s.finished);
+      boRematchEl.title = tr('换先再来一局', 'Rematch (swap sides)');
+    }
+    if (boStatusEl && s) {
+      var score = s.selfScore + ':' + s.peerScore;
+      var txt = '';
+      if (s.phase === 'my_turn') {
+        txt = tr('轮到你 · ', 'Your turn · ') + score;
+      } else if (s.phase === 'peer_turn') {
+        txt = tr('等对方 · ', 'Waiting · ') + score;
+      } else if (s.phase === 'win') {
+        txt = tr('🏆 胜 ', '🏆 Win ') + score;
+      } else if (s.phase === 'loss') {
+        txt = tr('😿 负 ', '😿 Loss ') + score;
+      } else if (s.phase === 'draw') {
+        txt = tr('🤝 和 ', '🤝 Draw ') + score;
+      } else {
+        txt = tr('待开局 · ', 'Ready · ') + score;
+      }
+      if (!boardOnlySmallWin && mod.isBoardOnlyMode()) {
+        txt += tr(' · 可拖边缘缩小', ' · Drag edge to shrink');
+      }
+      boStatusEl.textContent = txt;
+      boStatusEl.title = txt;
+    }
+  }
+
+  function handleBoardOnlyChange(active, isSmallWin) {
+    boardOnlySmallWin = Boolean(isSmallWin);
+    if (btnBoardOnlyEl) {
+      btnBoardOnlyEl.classList.toggle('active', Boolean(active));
+      btnBoardOnlyEl.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    syncBoardOnlyBar(lastTurnState);
+  }
+
+  function syncHotkeyTooltips() {
+    if (btnBoardOnlyEl) {
+      btnBoardOnlyEl.title =
+        tr(
+          '切换纯棋盘摸鱼模式（隐藏侧栏与头像，可拖窗口边缘缩至 220×248）',
+          'Switch to Board-Only mode (drag window edge down to 220x248)',
+        ) + getHotkeyHintSuffix('boardOnly');
+    }
+    if (boRestoreEl) {
+      boRestoreEl.title = tr('返回正常完整界面', 'Return to full normal view') + getHotkeyHintSuffix('boardOnly');
+    }
+    var stealthTitle =
+      (stealthMode
+        ? tr('当前为低调摸鱼配色（点击切回暖木棋盘）', 'Stealth paper theme active (click for Warm Kaya wood)')
+        : tr('切换低调摸鱼配色（浅灰极简纸感）', 'Switch to low-key Stealth paper theme')) +
+      getHotkeyHintSuffix('stealth');
+    if (btnStealthEl) btnStealthEl.title = stealthTitle;
+    if (boStealthEl) boStealthEl.title = stealthTitle;
+    if (btnBossEl) {
+      btnBossEl.title =
+        tr('老板键：一键伪装工作便签（联机不断线，自动静音）', 'Boss Key: disguise as Work Notes (keeps co-op, auto-mutes)') +
+        getHotkeyHintSuffix('bossKey');
+    }
+    if (bossResumeEl) {
+      bossResumeEl.title = tr('返回棋局', 'Resume board') + getHotkeyHintSuffix('bossKey');
+    }
+    if (btnHideEl) {
+      btnHideEl.title =
+        tr(
+          '快捷隐藏窗口（自动保存当前棋局，点桌宠身旁挂件可一键续盘）',
+          'Quick Hide window (saves board; click cat Dock badge to resume)',
+        ) + getHotkeyHintSuffix('quickHide');
+    }
+    if (btnKeysEl) {
+      btnKeysEl.title = tr(
+        '快捷键、窗口大小与偏好设置（自动记住上次设置）',
+        'Hotkeys, window size & preferences (auto-saved)',
+      );
+    }
+    if (boKeysEl) {
+      boKeysEl.title = tr(
+        '快捷键、窗口大小与偏好设置（自动记住上次设置）',
+        'Hotkeys, window size & preferences (auto-saved)',
+      );
+    }
+    if (btnMuteEl) {
+      btnMuteEl.title =
+        (soundMuted
+          ? tr('音效已静音（点击开启）', 'Sound muted (click to unmute)')
+          : tr('点击静音落子音效', 'Click to mute sound effects')) + getHotkeyHintSuffix('mute');
+    }
+    var undoBtn = document.getElementById('dg-btn-undo');
+    if (undoBtn) {
+      undoBtn.title = tr('悔棋', 'Undo move') + getHotkeyHintSuffix('undo');
+    }
+  }
+
+  function sanitizeSavedWinSize(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var w = Math.round(Number(raw.w));
+    var h = Math.round(Number(raw.h));
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
+    if (w < 220 || w > 960 || h < 248 || h > 960) return null;
+    return { w: w, h: h };
+  }
+
+  function sanitizeSizePreset(raw) {
+    if (raw === 'auto' || raw === 'mini' || raw === 'compact' || raw === 'classic') {
+      return raw;
+    }
+    return 'auto';
+  }
+
+  function tryHostResizeWindow(w, h) {
+    if (!SDK || !SDK.window) return;
+    try {
+      if (typeof SDK.window.setSize === 'function') {
+        Promise.resolve(SDK.window.setSize({ width: w, height: h })).catch(function () {});
+      } else if (typeof SDK.window.resize === 'function') {
+        Promise.resolve(SDK.window.resize(w, h)).catch(function () {});
+      }
+    } catch (_e) {
+      // Host v5.2.7 panel mode does not expose native window resize yet; handled smoothly in-frame
+    }
+  }
+
+  function applyWindowSizePref() {
+    var vpW = Math.round(window.innerWidth || 540);
+    var vpH = Math.round(window.innerHeight || 540);
+    var target = null;
+    if (prefSizePreset !== 'auto' && SIZE_PRESETS[prefSizePreset]) {
+      target = SIZE_PRESETS[prefSizePreset];
+    } else if (savedWinSize) {
+      target = savedWinSize;
+    }
+
+    var shouldFrame = Boolean(target && (target.w < vpW - 10 || target.h < vpH - 10));
+    if (dgAppEl) {
+      if (shouldFrame) {
+        var fw = Math.max(220, Math.min(vpW, target.w));
+        var fh = Math.max(248, Math.min(vpH, target.h));
+        dgAppEl.style.width = fw + 'px';
+        dgAppEl.style.height = fh + 'px';
+      } else {
+        dgAppEl.style.width = '';
+        dgAppEl.style.height = '';
+      }
+    }
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle('dg-sized-frame', shouldFrame);
+    }
+    mod.layoutBoardBox();
+  }
+
+  function selectSizePreset(presetKey) {
+    var clean = sanitizeSizePreset(presetKey);
+    prefSizePreset = clean;
+    if (clean === 'auto') {
+      savedWinSize = null;
+      prefBoardOnly = false;
+      mod.setBoardOnlyMode(false);
+    } else if (SIZE_PRESETS[clean]) {
+      var p = SIZE_PRESETS[clean];
+      savedWinSize = { w: p.w, h: p.h };
+      prefBoardOnly = Boolean(p.boardOnly);
+      mod.setBoardOnlyMode(prefBoardOnly);
+      tryHostResizeWindow(p.w, p.h);
+    }
+    applyWindowSizePref();
+    saveStats();
+    keysFeedbackText = tr(
+      '已保存窗口大小偏好（下次打开自动沿用）',
+      'Window size preference saved for future launches',
+    );
+    renderKeysModal();
+  }
+
+  function hasNonDefaultPrefs() {
+    return (
+      prefSizePreset !== 'auto' ||
+      savedWinSize !== null ||
+      prefBoardOnly !== false ||
+      stealthMode !== false ||
+      soundMuted !== false ||
+      prefShowCoords !== true ||
+      prefShowNums !== true ||
+      prefRenju !== false
+    );
+  }
+
+  function resetAllPrefs() {
+    prefSizePreset = 'auto';
+    savedWinSize = null;
+    prefBoardOnly = false;
+    stealthMode = false;
+    soundMuted = false;
+    prefShowCoords = true;
+    prefShowNums = true;
+    prefRenju = false;
+    mod.setBoardOnlyMode(false);
+    mod.setDisplayPrefs({ showCoords: true, showNums: true, renju: false });
+    applyStealthTheme();
+    applyWindowSizePref();
+    tryHostResizeWindow(540, 540);
+    saveStats();
+    keysFeedbackText = tr('已恢复窗口大小与全部默认偏好', 'Window size & preferences reset to defaults');
+    renderKeysModal();
+  }
+
+  function handleDisplayPrefsChange(nextPrefs) {
+    if (!nextPrefs || typeof nextPrefs !== 'object') return;
+    if (typeof nextPrefs.showCoords === 'boolean') prefShowCoords = nextPrefs.showCoords;
+    if (typeof nextPrefs.showNums === 'boolean') prefShowNums = nextPrefs.showNums;
+    if (typeof nextPrefs.renju === 'boolean') prefRenju = nextPrefs.renju;
+    saveStats();
+    if (keysModalOpen && activeSettingsTab === 'prefs') renderKeysModal();
+  }
+
+  function setSettingsTab(tab) {
+    activeSettingsTab = tab === 'prefs' ? 'prefs' : 'hotkeys';
+    if (activeSettingsTab !== 'hotkeys') recordingActionId = '';
+    keysFeedbackText = '';
+    renderKeysModal();
+  }
+
+  function renderPrefsPane() {
+    if (prefSizeTitleEl) {
+      prefSizeTitleEl.textContent = tr(
+        '窗口 / 棋盘尺寸（每次打开自动保留上次设置）',
+        'Window / Board Size (persisted across launches)',
+      );
+    }
+    if (prefOptsTitleEl) {
+      prefOptsTitleEl.textContent = tr(
+        '视图与棋盘偏好（更改即永久保存）',
+        'View & Board Preferences (saved automatically)',
+      );
+    }
+    if (prefSizeGroupEl) {
+      var pillLabels = {
+        auto: tr('自适应窗口', 'Auto Fit'),
+        mini: tr('迷你 240×272', 'Mini 240×272'),
+        compact: tr('紧凑 340×390', 'Compact 340×390'),
+        classic: tr('经典 540×540', 'Classic 540×540'),
+      };
+      var pills = prefSizeGroupEl.children || [];
+      for (var pi = 0; pi < pills.length; pi++) {
+        var pill = pills[pi];
+        var key = pill.getAttribute ? pill.getAttribute('data-size') : '';
+        if (key && pillLabels[key]) pill.textContent = pillLabels[key];
+        if (pill.classList) pill.classList.toggle('active', key === prefSizePreset);
+      }
+    }
+    if (prefSizeMetaEl) {
+      var curW = Math.round(window.innerWidth || 540);
+      var curH = Math.round(window.innerHeight || 540);
+      var savedLabel = savedWinSize
+        ? savedWinSize.w + '×' + savedWinSize.h
+        : tr('跟随默认 (540×540)', 'Default (540×540)');
+      prefSizeMetaEl.textContent = tr(
+        '当前窗口 ' + curW + '×' + curH + ' · 已记忆尺寸：' + savedLabel + '（拖窗口边缘也会自动更新）',
+        'Current ' + curW + '×' + curH + ' · Saved: ' + savedLabel + ' (dragging edges updates automatically)',
+      );
+    }
+    if (!prefTogglesEl) return;
+    while (prefTogglesEl.firstChild) {
+      prefTogglesEl.removeChild(prefTogglesEl.firstChild);
+    }
+    var toggleDefs = [
+      {
+        label: tr('视图模式', 'View Mode'),
+        on: prefBoardOnly,
+        onText: tr('纯棋盘', 'Board Only'),
+        offText: tr('完整双栏', 'Full UI'),
+        toggle: function () {
+          prefBoardOnly = !prefBoardOnly;
+          if (!prefBoardOnly && prefSizePreset === 'mini') {
+            prefSizePreset = 'auto';
+            savedWinSize = null;
+          }
+          mod.setBoardOnlyMode(prefBoardOnly);
+          applyWindowSizePref();
+          saveStats();
+          keysFeedbackText = tr('已保存视图模式偏好', 'View mode preference saved');
+          renderKeysModal();
+        },
+      },
+      {
+        label: tr('配色主题', 'Theme'),
+        on: stealthMode,
+        onText: tr('低调浅灰', 'Stealth'),
+        offText: tr('暖木棋盘', 'Warm Wood'),
+        toggle: function () {
+          stealthMode = !stealthMode;
+          applyStealthTheme();
+          saveStats();
+          keysFeedbackText = tr('已保存配色主题偏好', 'Theme preference saved');
+          renderKeysModal();
+        },
+      },
+      {
+        label: tr('落子音效', 'Sound FX'),
+        on: !soundMuted,
+        onText: tr('开启', 'On'),
+        offText: tr('静音', 'Muted'),
+        toggle: function () {
+          soundMuted = !soundMuted;
+          saveStats();
+          keysFeedbackText = tr('已保存音效开关偏好', 'Sound preference saved');
+          renderKeysModal();
+        },
+      },
+      {
+        label: tr('棋盘坐标 XY', 'Coords XY'),
+        on: prefShowCoords,
+        onText: tr('显示', 'Show'),
+        offText: tr('隐藏', 'Hide'),
+        toggle: function () {
+          prefShowCoords = !prefShowCoords;
+          mod.setDisplayPrefs({ showCoords: prefShowCoords });
+          saveStats();
+          keysFeedbackText = tr('已保存坐标显示偏好', 'Coordinates preference saved');
+          renderKeysModal();
+        },
+      },
+      {
+        label: tr('棋子手数 #', 'Move #'),
+        on: prefShowNums,
+        onText: tr('显示', 'Show'),
+        offText: tr('隐藏', 'Hide'),
+        toggle: function () {
+          prefShowNums = !prefShowNums;
+          mod.setDisplayPrefs({ showNums: prefShowNums });
+          saveStats();
+          keysFeedbackText = tr('已保存手数显示偏好', 'Move numbers preference saved');
+          renderKeysModal();
+        },
+      },
+      {
+        label: tr('默认黑方禁手', 'Default Renju'),
+        on: prefRenju,
+        onText: tr('开启', 'On'),
+        offText: tr('关闭', 'Off'),
+        toggle: function () {
+          prefRenju = !prefRenju;
+          mod.setDisplayPrefs({ renju: prefRenju });
+          saveStats();
+          keysFeedbackText = tr('已保存黑方禁手默认偏好', 'Default Renju preference saved');
+          renderKeysModal();
+        },
+      },
+    ];
+
+    for (var ti = 0; ti < toggleDefs.length; ti++) {
+      (function (item) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dg-pref-toggle' + (item.on ? ' is-on' : '');
+        var lbl = document.createElement('span');
+        lbl.textContent = item.label;
+        var badge = document.createElement('span');
+        badge.className = 'dg-pref-badge';
+        badge.textContent = item.on ? item.onText : item.offText;
+        btn.appendChild(lbl);
+        btn.appendChild(badge);
+        btn.addEventListener('click', item.toggle);
+        prefTogglesEl.appendChild(btn);
+      })(toggleDefs[ti]);
+    }
+  }
+
+  function renderKeysModal() {
+    var isPrefs = activeSettingsTab === 'prefs';
+    if (keysTitleEl) {
+      keysTitleEl.textContent = tr('⚙️ 快捷键与偏好设置', '⚙️ Hotkeys & Settings');
+    }
+    if (keysCloseEl) keysCloseEl.title = tr('关闭', 'Close');
+    if (tabHotkeysEl) {
+      tabHotkeysEl.textContent = tr('⌨️ 快捷键', '⌨️ Hotkeys');
+      tabHotkeysEl.classList.toggle('active', !isPrefs);
+      tabHotkeysEl.setAttribute('aria-selected', !isPrefs ? 'true' : 'false');
+    }
+    if (tabPrefsEl) {
+      tabPrefsEl.textContent = tr('📐 窗口与偏好', '📐 Size & Prefs');
+      tabPrefsEl.classList.toggle('active', isPrefs);
+      tabPrefsEl.setAttribute('aria-selected', isPrefs ? 'true' : 'false');
+    }
+    if (paneHotkeysEl) paneHotkeysEl.classList.toggle('hidden', isPrefs);
+    if (panePrefsEl) panePrefsEl.classList.toggle('hidden', !isPrefs);
+
+    if (keysHintEl) {
+      keysHintEl.textContent = tr(
+        '点击按键录制新键位（支持单键或 Ctrl/Alt/Shift 组合），录制时按 Backspace 可清空；可单独或全部恢复默认。',
+        'Click any keycap to rebind (single key or Ctrl/Alt/Shift combo). Press Backspace while recording to clear, or reset to defaults anytime.',
+      );
+    }
+    if (keysNoteEl) {
+      keysNoteEl.textContent = isPrefs
+        ? tr(
+            '注：窗口尺寸、纯棋盘、配色、音效与规则均永久保存在本地，每次打开延续上次设置直到再次修改。',
+            'Note: Size, view mode, theme, sound & rules persist locally on every launch until you change them.',
+          )
+        : tr(
+            '提示：快捷隐藏后点桌宠身旁 Dock 挂件可一键续盘；所有键位永久保存在本地隔离存储。',
+            'Tip: After Quick Hide, click the cat Dock badge to resume. Hotkeys persist locally.',
+          );
+    }
+    if (keysResetAllEl) {
+      if (isPrefs) {
+        keysResetAllEl.textContent = tr('↺ 恢复默认设置', '↺ Reset Settings');
+        keysResetAllEl.disabled = !hasNonDefaultPrefs();
+      } else {
+        keysResetAllEl.textContent = tr('↺ 恢复默认键位', '↺ Reset Hotkeys');
+        var anyModified = false;
+        for (var d = 0; d < HOTKEY_DEFS.length; d++) {
+          if (hotkeys[HOTKEY_DEFS[d].id] !== HOTKEY_DEFS[d].defaultKey) {
+            anyModified = true;
+            break;
+          }
+        }
+        keysResetAllEl.disabled = !anyModified;
+      }
+    }
+    if (keysDoneEl) keysDoneEl.textContent = tr('完成', 'Done');
+    if (keysFeedbackEl) keysFeedbackEl.textContent = keysFeedbackText;
+
+    if (isPrefs) {
+      renderPrefsPane();
+      return;
+    }
+
+    if (!keysListEl) return;
+    while (keysListEl.firstChild) {
+      keysListEl.removeChild(keysListEl.firstChild);
+    }
+
+    for (var i = 0; i < HOTKEY_DEFS.length; i++) {
+      (function (def) {
+        var row = document.createElement('div');
+        row.className = 'dg-key-row';
+
+        var meta = document.createElement('div');
+        meta.className = 'dg-key-meta';
+
+        var nameEl = document.createElement('div');
+        nameEl.className = 'dg-key-name';
+        nameEl.textContent = uiLang === 'en' ? def.nameEn : def.nameZh;
+
+        var descEl = document.createElement('div');
+        descEl.className = 'dg-key-desc';
+        descEl.textContent = uiLang === 'en' ? def.descEn : def.descZh;
+
+        meta.appendChild(nameEl);
+        meta.appendChild(descEl);
+
+        var ctrl = document.createElement('div');
+        ctrl.className = 'dg-key-ctrl';
+
+        var isRec = recordingActionId === def.id;
+        var currentSpec = hotkeys[def.id] || '';
+
+        var capBtn = document.createElement('button');
+        capBtn.type = 'button';
+        capBtn.className =
+          'dg-key-cap' + (isRec ? ' is-recording' : '') + (!isRec && !currentSpec ? ' is-unbound' : '');
+        capBtn.setAttribute('data-action', def.id);
+        capBtn.textContent = isRec ? tr('请按键…', 'Press key…') : formatHotkeyLabel(currentSpec);
+        capBtn.title = isRec
+          ? tr('按下目标键位完成绑定（Backspace 清空，再次点击取消）', 'Press a key to bind (Backspace to clear, click again to cancel)')
+          : tr('点击自定义该快捷键', 'Click to customize this shortcut');
+        capBtn.addEventListener('click', function () {
+          if (recordingActionId === def.id) {
+            recordingActionId = '';
+            keysFeedbackText = '';
+          } else {
+            recordingActionId = def.id;
+            keysFeedbackText = tr(
+              '正在录制「' + def.nameZh + '」— 请直接按键（Backspace 清空）',
+              'Recording "' + def.nameEn + '" — press a key (Backspace to clear)',
+            );
+          }
+          renderKeysModal();
+        });
+
+        var resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'dg-key-reset';
+        resetBtn.textContent = '↺';
+        resetBtn.disabled = currentSpec === def.defaultKey;
+        resetBtn.title =
+          tr('恢复默认：', 'Reset default: ') + formatHotkeyLabel(def.defaultKey);
+        resetBtn.addEventListener('click', function () {
+          if (recordingActionId === def.id) recordingActionId = '';
+          var conflictName = applyHotkeyBinding(def.id, def.defaultKey);
+          keysFeedbackText = conflictName
+            ? tr(
+                '已还原「' + def.nameZh + '」为 ' + formatHotkeyLabel(def.defaultKey) + '（已清空冲突项「' + conflictName + '」）',
+                'Reset "' + def.nameEn + '" to ' + formatHotkeyLabel(def.defaultKey) + ' (cleared "' + conflictName + '")',
+              )
+            : tr(
+                '已还原「' + def.nameZh + '」为默认键 ' + formatHotkeyLabel(def.defaultKey),
+                'Reset "' + def.nameEn + '" to default ' + formatHotkeyLabel(def.defaultKey),
+              );
+          renderKeysModal();
+        });
+
+        ctrl.appendChild(capBtn);
+        ctrl.appendChild(resetBtn);
+        row.appendChild(meta);
+        row.appendChild(ctrl);
+        keysListEl.appendChild(row);
+      })(HOTKEY_DEFS[i]);
+    }
+  }
+
+  function applyHotkeyBinding(actionId, spec) {
+    var conflictName = '';
+    if (spec) {
+      for (var i = 0; i < HOTKEY_DEFS.length; i++) {
+        var otherId = HOTKEY_DEFS[i].id;
+        if (otherId !== actionId && hotkeys[otherId] === spec) {
+          hotkeys[otherId] = '';
+          conflictName = getHotkeyActionName(otherId);
+        }
+      }
+    }
+    hotkeys[actionId] = spec;
+    syncHotkeyTooltips();
+    saveStats();
+    return conflictName;
+  }
+
+  function openKeysModal(initialTab) {
+    keysModalOpen = true;
+    activeSettingsTab = initialTab === 'prefs' ? 'prefs' : 'hotkeys';
+    recordingActionId = '';
+    keysFeedbackText = '';
+    if (keysModalEl) keysModalEl.classList.remove('hidden');
+    if (btnKeysEl) btnKeysEl.classList.add('active');
+    if (boKeysEl) boKeysEl.classList.add('active');
+    renderKeysModal();
+  }
+
+  function closeKeysModal() {
+    keysModalOpen = false;
+    recordingActionId = '';
+    keysFeedbackText = '';
+    if (keysModalEl) keysModalEl.classList.add('hidden');
+    if (btnKeysEl) btnKeysEl.classList.remove('active');
+    if (boKeysEl) boKeysEl.classList.remove('active');
+  }
+
+  function resetAllHotkeys() {
+    recordingActionId = '';
+    hotkeys = createDefaultHotkeys();
+    syncHotkeyTooltips();
+    saveStats();
+    keysFeedbackText = tr('已恢复全部默认快捷键', 'All hotkeys reset to defaults');
+    renderKeysModal();
+  }
+
+  function buildPersistedState(soloResumeSnap) {
+    var hkCopy = {};
+    for (var i = 0; i < HOTKEY_DEFS.length; i++) {
+      var id = HOTKEY_DEFS[i].id;
+      hkCopy[id] = typeof hotkeys[id] === 'string' ? hotkeys[id] : HOTKEY_DEFS[i].defaultKey;
+    }
+    var data = {
+      wins: stats.wins,
+      losses: stats.losses,
+      draws: stats.draws,
+      muted: soundMuted,
+      stealth: stealthMode,
+      boardOnly: prefBoardOnly,
+      showCoords: prefShowCoords,
+      showNums: prefShowNums,
+      renju: prefRenju,
+      sizePreset: prefSizePreset,
+      winSize: savedWinSize ? { w: savedWinSize.w, h: savedWinSize.h } : null,
+      hotkeys: hkCopy,
+    };
+    if (soloResumeSnap) {
+      data.soloResume = soloResumeSnap;
+    }
+    return data;
+  }
+
+  async function triggerQuickHide() {
+    if (quickHiding) return;
+    if (keysModalOpen) closeKeysModal();
+    quickHiding = true;
+    mod.clearPawOverlay();
+
+    var resumeSnap = !liveCoop && !waitingMode ? mod.exportSoloResume() : null;
+    if (SDK && SDK.storage && typeof SDK.storage.set === 'function') {
+      try {
+        await Promise.resolve(SDK.storage.set(STATS_STORAGE_KEY, buildPersistedState(resumeSnap)));
+      } catch (_e) {
+        // ignore storage errors
+      }
+    }
+
+    if (SDK && SDK.dock && typeof SDK.dock.set === 'function') {
+      try {
+        await Promise.resolve(
+          SDK.dock.set({
+            value: tr('待办', 'Notes'),
+            badge: tr('续盘', 'Open'),
+            accent: 'violet',
+            tooltip: tr('点击一键恢复双猫五子棋', 'Click to restore Dual-Cat Gomoku'),
+          }),
+        );
+      } catch (_e) {
+        // ignore dock errors
+      }
+    }
+
+    if (SDK && SDK.window && typeof SDK.window.close === 'function') {
+      try {
+        await Promise.resolve(SDK.window.close());
+        return;
+      } catch (_e) {
+        // Fall through to Boss Disguise if host does not implement window.close
+      }
+    }
+
+    quickHiding = false;
+    setBossDisguised(true);
+  }
+
+  function syncStaticLocaleUi() {
+    document.title = tr('双猫五子棋 · Dual-Cat Gomoku', 'Dual-Cat Gomoku · 双猫五子棋');
+    var titleEl = document.querySelector('.dg-title');
+    if (titleEl) titleEl.textContent = tr('⚫ 双猫五子棋', '⚫ Gomoku');
+    if (statsPillEl) {
+      statsPillEl.title = tr(
+        '累计战绩（仅保存在本地隔离存储）',
+        'Total W/L record (local isolated storage only)',
+      );
+    }
+    if (btnSoloEl) {
+      btnSoloEl.textContent = tr('🤖 AI', '🤖 AI');
+      btnSoloEl.title = tr('退出本次联机并切回单人 AI 陪练', 'Leave co-op match and switch to Solo AI');
+    }
+    if (btnBoardOnlyEl) {
+      btnBoardOnlyEl.innerHTML =
+        '<span class="dg-bo-btn-ico">▦</span><span class="dg-bo-btn-txt"> ' +
+        tr('纯棋盘', 'Board Only') +
+        '</span>';
+    }
+    if (boRestoreEl) {
+      boRestoreEl.textContent = tr('↩ 返回正常', '↩ Normal');
+    }
+    if (inviteAcceptEl) inviteAcceptEl.textContent = tr('接受', 'Accept');
+    if (inviteDeclineEl) inviteDeclineEl.textContent = tr('拒绝', 'Decline');
+    syncHotkeyTooltips();
+    syncBossCoverLocale();
+    syncBoardOnlyBar(lastTurnState);
+    if (keysModalOpen) renderKeysModal();
+  }
+
+  function applyStealthTheme() {
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle('dg-stealth', stealthMode);
+    }
+    if (btnStealthEl) {
+      btnStealthEl.classList.toggle('active', stealthMode);
+      btnStealthEl.setAttribute('aria-pressed', stealthMode ? 'true' : 'false');
+    }
+    if (boStealthEl) {
+      boStealthEl.classList.toggle('active', stealthMode);
+      boStealthEl.setAttribute('aria-pressed', stealthMode ? 'true' : 'false');
+    }
+    syncHotkeyTooltips();
+    mod.setStealthMode(stealthMode);
+    syncDockBadge(lastTurnState);
+  }
+
+  function syncBossNotice() {
+    if (!bossDotEl) return;
+    var hasTurn = Boolean(bossDisguised && lastTurnState && lastTurnState.phase === 'my_turn' && lastTurnState.moveCount > 0);
+    bossDotEl.classList.toggle('active', hasTurn);
+    bossDotEl.title = hasTurn ? tr('已更新', 'Updated') : '';
+  }
+
+  function setBossDisguised(active) {
+    var next = Boolean(active);
+    if (bossDisguised === next) return;
+    bossDisguised = next;
+    if (bossCoverEl) bossCoverEl.classList.toggle('hidden', !bossDisguised);
+    if (btnBossEl) {
+      btnBossEl.classList.toggle('active', bossDisguised);
+      btnBossEl.setAttribute('aria-pressed', bossDisguised ? 'true' : 'false');
+    }
+    if (bossDisguised) {
+      mod.clearPawOverlay();
+    } else {
+      mod.layoutBoardBox();
+    }
+    syncBossNotice();
+    syncDockBadge(lastTurnState);
+  }
+
+  function syncDockBadge(state) {
+    if (!SDK || !SDK.dock || typeof SDK.dock.set !== 'function') return;
+    var s = state || lastTurnState;
+    if (!s) return;
+    var score = s.selfScore + ':' + s.peerScore;
+    var value = '';
+    var badge = '';
+    var accent = 'violet';
+    var tooltip = '';
+
+    if (bossDisguised) {
+      var dot = s.phase === 'my_turn' && s.moveCount > 0 ? '·' : '';
+      value = tr('便签' + dot, 'Notes' + dot);
+      badge = tr('草稿', 'Draft');
+      accent = 'violet';
+      tooltip = tr('今日待办清单', 'Daily Work Notes');
+    } else if (stealthMode) {
+      if (s.phase === 'my_turn') {
+        value = tr('待处理', 'Ready');
+        badge = score;
+        accent = 'violet';
+      } else if (s.phase === 'peer_turn') {
+        value = tr('等待中', 'Wait');
+        badge = score;
+        accent = 'violet';
+      } else if (s.phase === 'win' || s.phase === 'loss' || s.phase === 'draw') {
+        value = score;
+        badge = tr('已完结', 'Done');
+        accent = 'violet';
+      } else {
+        value = tr('就绪', 'Idle');
+        badge = score;
+        accent = 'violet';
+      }
+      tooltip = tr('紧凑棋盘 · ', 'Compact board · ') + score;
+    } else if (s.phase === 'my_turn') {
+      value = tr('轮到你', 'Your Turn');
+      badge = score;
+      accent = 'amber';
+      tooltip = tr('双猫五子棋 · 轮到你落子', 'Dual-Cat Gomoku · Your turn');
+    } else if (s.phase === 'peer_turn') {
+      value = tr('等对方', 'Waiting');
+      badge = score;
+      accent = 'violet';
+      tooltip = tr('双猫五子棋 · 等待对手落子', 'Dual-Cat Gomoku · Waiting for peer');
+    } else if (s.phase === 'win') {
+      value = tr('胜 ' + score, 'Win ' + score);
+      badge = tr('五子棋', 'Gomoku');
+      accent = 'lime';
+      tooltip = tr('双猫五子棋 · 本局获胜', 'Dual-Cat Gomoku · Victory');
+    } else if (s.phase === 'loss') {
+      value = tr('负 ' + score, 'Loss ' + score);
+      badge = tr('五子棋', 'Gomoku');
+      accent = 'violet';
+      tooltip = tr('双猫五子棋 · 下局再战', 'Dual-Cat Gomoku · Rematch');
+    } else if (s.phase === 'draw') {
+      value = tr('和 ' + score, 'Draw ' + score);
+      badge = tr('五子棋', 'Gomoku');
+      accent = 'amber';
+      tooltip = tr('双猫五子棋 · 满盘和棋', 'Dual-Cat Gomoku · Draw');
+    } else {
+      value = tr('五子棋', 'Gomoku');
+      badge = liveCoop || waitingMode ? tr('联机', 'Co-op') : score;
+      accent = 'violet';
+      tooltip = tr('双猫五子棋', 'Dual-Cat Gomoku');
+    }
+
+    var key = value + '|' + badge + '|' + accent + '|' + tooltip;
+    if (key === lastDockKey) return;
+    lastDockKey = key;
+    try {
+      Promise.resolve(
+        SDK.dock.set({
+          value: value,
+          badge: badge,
+          accent: accent,
+          tooltip: tooltip,
+        }),
+      ).catch(function () {});
+    } catch (_e) {
+      // ignore dock errors
+    }
+  }
+
+  function handleTurnStateChange(state) {
+    lastTurnState = state;
+    syncBossNotice();
+    syncBoardOnlyBar(state);
+    syncDockBadge(state);
+  }
+
+  function handleRemoteTurnArrived(info) {
+    syncBossNotice();
+    if (!liveCoop || bossDisguised || !SDK || !SDK.bubble || typeof SDK.bubble.show !== 'function') {
+      return;
+    }
+    var isUnfocused =
+      Boolean(typeof document !== 'undefined' && document.hidden) ||
+      Boolean(typeof document !== 'undefined' && typeof document.hasFocus === 'function' && !document.hasFocus());
+    if (!isUnfocused) return;
+    var now = Date.now();
+    if (now - lastTurnBubbleAt < 2500) return;
+    lastTurnBubbleAt = now;
+    var coord = (info && info.coord) || '';
+    var peerNick = (info && info.peerNick) || tr('好友', 'Peer');
+    try {
+      Promise.resolve(
+        SDK.bubble.show(
+          stealthMode
+            ? {
+                icon: '📌',
+                title: tr('事项更新', 'Updated') + (coord ? ' (' + coord + ')' : ''),
+                accent: 'violet',
+                ttlMs: 3000,
+              }
+            : {
+                icon: '⚫',
+                title: tr('轮到你落子', 'Your turn') + (coord ? ' · ' + coord : ''),
+                sub: peerNick + tr(' 刚落了一子', ' just moved'),
+                accent: 'amber',
+                ttlMs: 3600,
+              },
+        ),
+      ).catch(function () {});
+    } catch (_e) {
+      // ignore bubble errors
+    }
+  }
 
   function renderStatsPill() {
     if (statsPillEl) {
-      statsPillEl.textContent = '胜 ' + stats.wins + ' · 负 ' + stats.losses;
+      statsPillEl.textContent = tr(
+        stats.wins + '胜' + stats.losses + '负',
+        stats.wins + 'W ' + stats.losses + 'L',
+      );
     }
     if (btnMuteEl) {
       btnMuteEl.textContent = soundMuted ? '🔇' : '🔊';
-      btnMuteEl.title = soundMuted ? '音效已静音（点击开启）' : '点击静音落子音效';
     }
+    syncHotkeyTooltips();
   }
 
   function saveStats() {
     renderStatsPill();
     if (!SDK || !SDK.storage || typeof SDK.storage.set !== 'function') return;
     try {
-      Promise.resolve(
-        SDK.storage.set(STATS_STORAGE_KEY, {
-          wins: stats.wins,
-          losses: stats.losses,
-          draws: stats.draws,
-          muted: soundMuted,
-        }),
-      ).catch(function () {});
+      Promise.resolve(SDK.storage.set(STATS_STORAGE_KEY, buildPersistedState(null))).catch(function () {});
     } catch (_e) {
       // ignore storage errors
     }
   }
 
   function triggerWinReaction() {
+    if (bossDisguised) return;
     try {
       if (!SDK) return;
       if (SDK.pet && typeof SDK.pet.react === 'function') {
         Promise.resolve(SDK.pet.react('happy', { durationMs: 3200 })).catch(function () {});
       }
-      if (SDK.pet && typeof SDK.pet.playSfx === 'function') {
+      if (!soundMuted && !stealthMode && SDK.pet && typeof SDK.pet.playSfx === 'function') {
         Promise.resolve(SDK.pet.playSfx('chime')).catch(function () {});
       }
       if (SDK.bubble && typeof SDK.bubble.show === 'function') {
         Promise.resolve(
-          SDK.bubble.show({
-            icon: '🏆',
-            title: '🏆 五子棋获胜啦喵！',
-            sub: liveCoop ? '双猫五子棋 · 联机五子连珠' : '双猫五子棋 · 战胜 AI 陪练',
-            accent: 'amber',
-            ttlMs: 4500,
-          }),
+          SDK.bubble.show(
+            stealthMode
+              ? {
+                  icon: '✅',
+                  title: tr('本轮已完成', 'Round complete'),
+                  accent: 'violet',
+                  ttlMs: 3200,
+                }
+              : {
+                  icon: '🏆',
+                  title: tr('🏆 五子棋获胜啦喵！', '🏆 Gomoku Victory, meow!'),
+                  sub: liveCoop
+                    ? tr('双猫五子棋 · 联机五子连珠', 'Dual-Cat Gomoku · Live Co-op Win')
+                    : tr('双猫五子棋 · 战胜 AI 陪练', 'Dual-Cat Gomoku · Beat Solo AI'),
+                  accent: 'amber',
+                  ttlMs: 4500,
+                },
+          ),
         ).catch(function () {});
       }
     } catch (_e) {
@@ -4008,6 +5821,7 @@
   }
 
   function triggerLossReaction() {
+    if (bossDisguised) return;
     try {
       if (SDK && SDK.pet && typeof SDK.pet.react === 'function') {
         Promise.resolve(SDK.pet.react('curious', { durationMs: 2200 })).catch(function () {});
@@ -4041,7 +5855,8 @@
         if (payload && payload.t === 'v_gomoku_hover') return;
         mod.notifyBubble(
           'self',
-          '⚠️ 同步受限：' + (err && err.message ? err.message : '发送失败'),
+          tr('⚠️ 同步受限：', '⚠️ Sync limited: ') +
+            (err && err.message ? err.message : tr('发送失败', 'send failed')),
           2800,
         );
       });
@@ -4051,19 +5866,19 @@
   }
 
   function syncBridgeUi() {
-    var peerLabel = (currentRoom && currentRoom.peer && currentRoom.peer.nick) || '好友';
+    var peerLabel = (currentRoom && currentRoom.peer && currentRoom.peer.nick) || tr('好友', 'Friend');
     if (livePillEl) {
       if (liveCoop && currentRoom) {
-        livePillEl.textContent = '● 联机中 · ' + peerLabel;
+        livePillEl.textContent = tr('● 联机 · ', '● Live · ') + peerLabel;
         livePillEl.classList.remove('demo');
       } else if (waitingInvite && currentRoom) {
-        livePillEl.textContent = '⏳ 等待 ' + peerLabel + ' 加入…';
+        livePillEl.textContent = tr('⏳ 待加入 · ', '⏳ Inviting · ') + peerLabel;
         livePillEl.classList.add('demo');
       } else if (waitingMode && currentRoom) {
-        livePillEl.textContent = '🟢 联机就绪 · ' + peerLabel;
+        livePillEl.textContent = tr('🟢 就绪 · ', '🟢 Ready · ') + peerLabel;
         livePillEl.classList.remove('demo');
       } else {
-        livePillEl.textContent = '🐾 单人 AI 陪练';
+        livePillEl.textContent = tr('🐾 单人 AI', '🐾 Solo AI');
         livePillEl.classList.add('demo');
       }
     }
@@ -4073,14 +5888,17 @@
       btnInviteEl.disabled = !currentRoom;
       btnInviteEl.classList.toggle('waiting', waitingInvite);
       if (!currentRoom) {
-        btnInviteEl.textContent = '🎮 邀请好友对弈';
-        btnInviteEl.title = '请先进入串门房间再邀请好友对弈';
+        btnInviteEl.textContent = tr('🎮 邀请', '🎮 Invite');
+        btnInviteEl.title = tr('请先进入串门房间再邀请好友对弈', 'Join a Visit room first to invite a friend');
       } else if (waitingInvite) {
-        btnInviteEl.textContent = '⏳ 取消邀请';
-        btnInviteEl.title = '点击取消本次联机邀请';
+        btnInviteEl.textContent = tr('⏳ 取消', '⏳ Cancel');
+        btnInviteEl.title = tr('点击取消本次联机邀请', 'Click to cancel this co-op invite');
       } else {
-        btnInviteEl.textContent = '🎮 邀请好友对弈';
-        btnInviteEl.title = '向当前串门好友发送实时五子棋邀请（对方未安装也能一键安全加入）';
+        btnInviteEl.textContent = tr('🎮 邀请', '🎮 Invite');
+        btnInviteEl.title = tr(
+          '向当前串门好友发送实时五子棋邀请（对方未安装也能一键安全加入）',
+          'Invite your Visit peer to live Gomoku (1-click install if missing)',
+        );
       }
     }
 
@@ -4091,16 +5909,35 @@
     renderStatsPill();
   }
 
+  function applySelfRoomProfile(room) {
+    if (!room || !room.self) return;
+    if (typeof room.self.nick === 'string' && room.self.nick.trim()) {
+      hostNick = room.self.nick.trim();
+    }
+    if (typeof room.self.breed === 'string' && room.self.breed.trim()) {
+      hostBreed = room.self.breed.trim();
+    }
+    if (isSafeImageDataUrl(room.self.avatarDataUrl)) {
+      hostAvatarDataUrl = room.self.avatarDataUrl;
+    }
+    if (isSafeImageDataUrl(room.self.pawDataUrl)) {
+      hostPawDataUrl = room.self.pawDataUrl;
+    }
+  }
+
   function mountSoloMode() {
     liveCoop = false;
     waitingMode = false;
     waitingInvite = false;
     if (inviteBannerEl) inviteBannerEl.classList.add('hidden');
     var aiBreed = hostBreed === 'orange-tabby' ? 'ragdoll' : 'orange-tabby';
-    var aiNick = aiBreed === 'ragdoll' ? '布偶 AI 陪练' : '橘猫 AI 陪练';
+    var aiNick =
+      aiBreed === 'ragdoll'
+        ? tr('布偶 AI 陪练', 'Ragdoll AI')
+        : tr('橘猫 AI 陪练', 'Tabby AI');
     mod.mount(mountEl, {
       role: 'host',
-      hostNick: hostNick,
+      hostNick: getEffectiveHostNick(),
       hostBreed: hostBreed,
       hostAvatarDataUrl: hostAvatarDataUrl,
       hostPawDataUrl: hostPawDataUrl,
@@ -4112,12 +5949,19 @@
       waitingPeer: false,
       waitingInvited: false,
       isSoundMuted: function () {
-        return soundMuted;
+        return soundMuted || bossDisguised;
       },
       getSoundVolume: function () {
         return 0.8;
       },
+      showCoords: prefShowCoords,
+      showNums: prefShowNums,
+      initialRenju: prefRenju,
       onGameResult: onGameResult,
+      onTurnStateChange: handleTurnStateChange,
+      onRemoteTurnArrived: handleRemoteTurnArrived,
+      onBoardOnlyChange: handleBoardOnlyChange,
+      onDisplayPrefsChange: handleDisplayPrefsChange,
     });
     syncBridgeUi();
   }
@@ -4132,25 +5976,14 @@
     waitingMode = true;
     waitingInvite = Boolean(invited);
     userChoseSolo = false;
-    if (room.self && typeof room.self.nick === 'string' && room.self.nick.trim()) {
-      hostNick = room.self.nick.trim();
-    }
-    if (room.self && typeof room.self.breed === 'string' && room.self.breed.trim()) {
-      hostBreed = room.self.breed.trim();
-    }
-    if (room.self && typeof room.self.avatarDataUrl === 'string' && room.self.avatarDataUrl.indexOf('data:image/') === 0) {
-      hostAvatarDataUrl = room.self.avatarDataUrl;
-    }
-    if (room.self && typeof room.self.pawDataUrl === 'string' && room.self.pawDataUrl.indexOf('data:image/') === 0) {
-      hostPawDataUrl = room.self.pawDataUrl;
-    }
-    var peerNick = (room.peer && room.peer.nick) || '好友猫';
+    applySelfRoomProfile(room);
+    var peerNick = (room.peer && room.peer.nick) || tr('好友猫', 'Friend Cat');
     var peerBreed = (room.peer && room.peer.breed) || (hostBreed === 'orange-tabby' ? 'black' : 'orange-tabby');
-    var peerAvatarDataUrl = (room.peer && typeof room.peer.avatarDataUrl === 'string') ? room.peer.avatarDataUrl : '';
-    var peerPawDataUrl = (room.peer && typeof room.peer.pawDataUrl === 'string') ? room.peer.pawDataUrl : '';
+    var peerAvatarDataUrl = room.peer && isSafeImageDataUrl(room.peer.avatarDataUrl) ? room.peer.avatarDataUrl : '';
+    var peerPawDataUrl = room.peer && isSafeImageDataUrl(room.peer.pawDataUrl) ? room.peer.pawDataUrl : '';
     mod.mount(mountEl, {
       role: room.role === 'guest' ? 'guest' : 'host',
-      hostNick: hostNick,
+      hostNick: getEffectiveHostNick(),
       hostBreed: hostBreed,
       hostAvatarDataUrl: hostAvatarDataUrl,
       hostPawDataUrl: hostPawDataUrl,
@@ -4162,12 +5995,19 @@
       waitingPeer: true,
       waitingInvited: Boolean(invited),
       isSoundMuted: function () {
-        return soundMuted;
+        return soundMuted || bossDisguised;
       },
       getSoundVolume: function () {
         return 0.8;
       },
+      showCoords: prefShowCoords,
+      showNums: prefShowNums,
+      initialRenju: prefRenju,
       onGameResult: onGameResult,
+      onTurnStateChange: handleTurnStateChange,
+      onRemoteTurnArrived: handleRemoteTurnArrived,
+      onBoardOnlyChange: handleBoardOnlyChange,
+      onDisplayPrefsChange: handleDisplayPrefsChange,
     });
     syncBridgeUi();
   }
@@ -4183,25 +6023,14 @@
     waitingInvite = false;
     userChoseSolo = false;
     if (inviteBannerEl) inviteBannerEl.classList.add('hidden');
-    if (room.self && typeof room.self.nick === 'string' && room.self.nick.trim()) {
-      hostNick = room.self.nick.trim();
-    }
-    if (room.self && typeof room.self.breed === 'string' && room.self.breed.trim()) {
-      hostBreed = room.self.breed.trim();
-    }
-    if (room.self && typeof room.self.avatarDataUrl === 'string' && room.self.avatarDataUrl.indexOf('data:image/') === 0) {
-      hostAvatarDataUrl = room.self.avatarDataUrl;
-    }
-    if (room.self && typeof room.self.pawDataUrl === 'string' && room.self.pawDataUrl.indexOf('data:image/') === 0) {
-      hostPawDataUrl = room.self.pawDataUrl;
-    }
-    var peerNick = (room.peer && room.peer.nick) || '好友猫';
+    applySelfRoomProfile(room);
+    var peerNick = (room.peer && room.peer.nick) || tr('好友猫', 'Friend Cat');
     var peerBreed = (room.peer && room.peer.breed) || (hostBreed === 'orange-tabby' ? 'black' : 'orange-tabby');
-    var peerAvatarDataUrl = (room.peer && typeof room.peer.avatarDataUrl === 'string') ? room.peer.avatarDataUrl : '';
-    var peerPawDataUrl = (room.peer && typeof room.peer.pawDataUrl === 'string') ? room.peer.pawDataUrl : '';
+    var peerAvatarDataUrl = room.peer && isSafeImageDataUrl(room.peer.avatarDataUrl) ? room.peer.avatarDataUrl : '';
+    var peerPawDataUrl = room.peer && isSafeImageDataUrl(room.peer.pawDataUrl) ? room.peer.pawDataUrl : '';
     mod.mount(mountEl, {
       role: room.role === 'guest' ? 'guest' : 'host',
-      hostNick: hostNick,
+      hostNick: getEffectiveHostNick(),
       hostBreed: hostBreed,
       hostAvatarDataUrl: hostAvatarDataUrl,
       hostPawDataUrl: hostPawDataUrl,
@@ -4213,12 +6042,19 @@
       waitingPeer: false,
       waitingInvited: false,
       isSoundMuted: function () {
-        return soundMuted;
+        return soundMuted || bossDisguised;
       },
       getSoundVolume: function () {
         return 0.8;
       },
+      showCoords: prefShowCoords,
+      showNums: prefShowNums,
+      initialRenju: prefRenju,
       onGameResult: onGameResult,
+      onTurnStateChange: handleTurnStateChange,
+      onRemoteTurnArrived: handleRemoteTurnArrived,
+      onBoardOnlyChange: handleBoardOnlyChange,
+      onDisplayPrefsChange: handleDisplayPrefsChange,
       onPeerExited: function () {
         liveCoop = false;
         waitingMode = false;
@@ -4226,6 +6062,8 @@
         syncBridgeUi();
       },
     });
+    // Actively request board state on live mount so reopening mid-match never deadlocks
+    mod.requestStateSync(true);
     syncBridgeUi();
   }
 
@@ -4233,7 +6071,7 @@
   if (btnInviteEl) {
     btnInviteEl.addEventListener('click', function () {
       if (!currentRoom || !SDK || !SDK.visit) {
-        mod.notifyBubble('self', '请先进入串门房间再邀请好友哦~', 2400);
+        mod.notifyBubble('self', tr('请先进入串门房间再邀请好友哦~', 'Join a Visit room first to invite a friend~'), 2400);
         return;
       }
       if (waitingInvite) {
@@ -4243,7 +6081,7 @@
         }
         syncBridgeUi();
         Promise.resolve(SDK.visit.cancelInvite()).catch(function () {});
-        mod.notifyBubble('self', '已取消联机邀请', 2000);
+        mod.notifyBubble('self', tr('已取消联机邀请', 'Co-op invite canceled'), 2000);
         return;
       }
       userChoseSolo = false;
@@ -4256,7 +6094,7 @@
       }
       Promise.resolve(SDK.visit.invite({ mode: 'gomoku15' }))
         .then(function () {
-          mod.notifyBubble('self', '🎮 已向好友发送五子棋邀请，等待加入…', 3000);
+          mod.notifyBubble('self', tr('🎮 已向好友发送五子棋邀请，等待加入…', '🎮 Invite sent — waiting for peer…'), 3000);
         })
         .catch(function (err) {
           waitingInvite = false;
@@ -4266,7 +6104,7 @@
           syncBridgeUi();
           mod.notifyBubble(
             'self',
-            '⚠️ 邀请失败：' + (err && err.message ? err.message : String(err)),
+            tr('⚠️ 邀请失败：', '⚠️ Invite failed: ') + (err && err.message ? err.message : String(err)),
             3200,
           );
         });
@@ -4284,9 +6122,259 @@
         Promise.resolve(SDK.visit.exit('solo_switch')).catch(function () {});
       }
       mountSoloMode();
-      mod.notifyBubble('self', '🤖 已切回单人 AI 陪练模式', 2200);
+      mod.notifyBubble('self', tr('🤖 已切回单人 AI 陪练模式', '🤖 Switched to Solo AI sparring'), 2200);
     });
   }
+
+  function setBoardOnlyUserChoice(active, showHint) {
+    var next = Boolean(active);
+    var wasSmall = boardOnlySmallWin;
+    prefBoardOnly = next;
+    if (!next) {
+      if (prefSizePreset === 'mini') {
+        prefSizePreset = 'auto';
+        savedWinSize = null;
+      } else if (savedWinSize && (savedWinSize.w < 430 || savedWinSize.h < 410)) {
+        savedWinSize = null;
+      }
+      applyWindowSizePref();
+    }
+    mod.setBoardOnlyMode(next);
+    saveStats();
+    if (!next && wasSmall && showHint && (window.innerWidth < 430 || window.innerHeight < 410)) {
+      mod.notifyBubble(
+        'self',
+        tr('已返回完整界面（拉宽窗口即可恢复原双栏大窗）', 'Normal view restored (widen window for classic 2-column)'),
+        2600,
+      );
+    }
+  }
+
+  if (btnBoardOnlyEl) {
+    btnBoardOnlyEl.addEventListener('click', function () {
+      setBoardOnlyUserChoice(true, false);
+    });
+  }
+
+  if (boRestoreEl) {
+    boRestoreEl.addEventListener('click', function () {
+      setBoardOnlyUserChoice(false, true);
+    });
+  }
+
+  if (boKeysEl) {
+    boKeysEl.addEventListener('click', function () {
+      if (keysModalOpen) closeKeysModal();
+      else openKeysModal('prefs');
+    });
+  }
+
+  if (boStealthEl) {
+    boStealthEl.addEventListener('click', function () {
+      stealthMode = !stealthMode;
+      applyStealthTheme();
+      saveStats();
+    });
+  }
+
+  if (boRematchEl) {
+    boRematchEl.addEventListener('click', function () {
+      mod.triggerRematch();
+    });
+  }
+
+  if (btnStealthEl) {
+    btnStealthEl.addEventListener('click', function () {
+      stealthMode = !stealthMode;
+      applyStealthTheme();
+      saveStats();
+    });
+  }
+
+  if (btnBossEl) {
+    btnBossEl.addEventListener('click', function () {
+      setBossDisguised(!bossDisguised);
+    });
+  }
+
+  if (btnHideEl) {
+    btnHideEl.addEventListener('click', function () {
+      void triggerQuickHide();
+    });
+  }
+
+  if (btnKeysEl) {
+    btnKeysEl.addEventListener('click', function () {
+      if (keysModalOpen) closeKeysModal();
+      else openKeysModal('hotkeys');
+    });
+  }
+
+  if (tabHotkeysEl) {
+    tabHotkeysEl.addEventListener('click', function () {
+      setSettingsTab('hotkeys');
+    });
+  }
+
+  if (tabPrefsEl) {
+    tabPrefsEl.addEventListener('click', function () {
+      setSettingsTab('prefs');
+    });
+  }
+
+  if (prefSizeGroupEl) {
+    var initPills = prefSizeGroupEl.children || [];
+    for (var ip = 0; ip < initPills.length; ip++) {
+      (function (pillBtn) {
+        var key = pillBtn.getAttribute ? pillBtn.getAttribute('data-size') : '';
+        if (key) {
+          pillBtn.addEventListener('click', function () {
+            selectSizePreset(key);
+          });
+        }
+      })(initPills[ip]);
+    }
+  }
+
+  if (keysCloseEl) {
+    keysCloseEl.addEventListener('click', closeKeysModal);
+  }
+
+  if (keysDoneEl) {
+    keysDoneEl.addEventListener('click', closeKeysModal);
+  }
+
+  if (keysResetAllEl) {
+    keysResetAllEl.addEventListener('click', function () {
+      if (activeSettingsTab === 'prefs') resetAllPrefs();
+      else resetAllHotkeys();
+    });
+  }
+
+  if (keysModalEl) {
+    keysModalEl.addEventListener('click', function (ev) {
+      if (ev && ev.target === keysModalEl) {
+        closeKeysModal();
+      }
+    });
+  }
+
+  if (bossResumeEl) {
+    bossResumeEl.addEventListener('click', function () {
+      setBossDisguised(false);
+    });
+  }
+
+  window.addEventListener('keydown', function (ev) {
+    if (!ev || ev.repeat) return;
+
+    if (keysModalOpen) {
+      if (recordingActionId) {
+        if (isModifierOnlyEvent(ev)) return;
+        ev.preventDefault();
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+
+        var isClearKey =
+          (ev.code === 'Backspace' ||
+            ev.code === 'Delete' ||
+            ev.key === 'Backspace' ||
+            ev.key === 'Delete') &&
+          !ev.ctrlKey &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          !ev.metaKey;
+
+        if (isClearKey) {
+          var clearedName = getHotkeyActionName(recordingActionId);
+          applyHotkeyBinding(recordingActionId, '');
+          recordingActionId = '';
+          keysFeedbackText = tr(
+            '已清空「' + clearedName + '」快捷键',
+            'Cleared shortcut for "' + clearedName + '"',
+          );
+          renderKeysModal();
+          return;
+        }
+
+        var recordedSpec = normalizeKeyEvent(ev);
+        if (!recordedSpec) {
+          keysFeedbackText = tr('不支持该按键，请换一个键位', 'Unsupported key — try another');
+          renderKeysModal();
+          return;
+        }
+
+        var targetName = getHotkeyActionName(recordingActionId);
+        var conflictName = applyHotkeyBinding(recordingActionId, recordedSpec);
+        recordingActionId = '';
+        keysFeedbackText = conflictName
+          ? tr(
+              '已设「' + targetName + '」为 ' + formatHotkeyLabel(recordedSpec) + '（已清空冲突项「' + conflictName + '」）',
+              'Bound "' + targetName + '" to ' + formatHotkeyLabel(recordedSpec) + ' (cleared "' + conflictName + '")',
+            )
+          : tr(
+              '已设「' + targetName + '」为 ' + formatHotkeyLabel(recordedSpec),
+              'Bound "' + targetName + '" to ' + formatHotkeyLabel(recordedSpec),
+            );
+        renderKeysModal();
+        return;
+      }
+
+      if (ev.key === 'Escape' || ev.code === 'Escape') {
+        ev.preventDefault();
+        closeKeysModal();
+      }
+      return;
+    }
+
+    if (
+      ev.isComposing &&
+      !ev.altKey &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      ev.key !== 'Escape' &&
+      ev.code !== 'Escape'
+    ) {
+      return;
+    }
+
+    var spec = normalizeKeyEvent(ev);
+    if (!spec) return;
+
+    if (hotkeys.quickHide && spec === hotkeys.quickHide) {
+      ev.preventDefault();
+      void triggerQuickHide();
+      return;
+    }
+    if (hotkeys.bossKey && spec === hotkeys.bossKey) {
+      ev.preventDefault();
+      setBossDisguised(!bossDisguised);
+      return;
+    }
+    if (bossDisguised) return;
+
+    if (hotkeys.boardOnly && spec === hotkeys.boardOnly) {
+      ev.preventDefault();
+      setBoardOnlyUserChoice(!mod.isBoardOnlyMode(), true);
+      return;
+    }
+    if (hotkeys.stealth && spec === hotkeys.stealth) {
+      ev.preventDefault();
+      stealthMode = !stealthMode;
+      applyStealthTheme();
+      saveStats();
+      return;
+    }
+    if (hotkeys.undo && spec === hotkeys.undo) {
+      ev.preventDefault();
+      mod.triggerUndo();
+      return;
+    }
+    if (hotkeys.mute && spec === hotkeys.mute) {
+      ev.preventDefault();
+      soundMuted = !soundMuted;
+      saveStats();
+    }
+  });
 
   if (btnMuteEl) {
     btnMuteEl.addEventListener('click', function () {
@@ -4305,12 +6393,12 @@
       Promise.resolve(SDK.visit.acceptInvite())
         .then(function () {
           mountLiveMode(currentRoom);
-          mod.notifyBubble('self', '🎮 已接受邀请，实时双猫对弈开局！', 2600);
+          mod.notifyBubble('self', tr('🎮 已接受邀请，实时双猫对弈开局！', '🎮 Invite accepted — match started!'), 2600);
         })
         .catch(function (err) {
           mod.notifyBubble(
             'self',
-            '⚠️ 加入失败：' + (err && err.message ? err.message : String(err)),
+            tr('⚠️ 加入失败：', '⚠️ Failed to join: ') + (err && err.message ? err.message : String(err)),
             3000,
           );
         });
@@ -4327,41 +6415,49 @@
   }
 
   window.addEventListener('resize', function () {
-    mod.layoutBoardBox();
+    var curW = Math.round(window.innerWidth || 0);
+    var curH = Math.round(window.innerHeight || 0);
+    if (
+      prefsLoaded &&
+      curW >= 220 &&
+      curH >= 248 &&
+      (Math.abs(curW - lastViewportW) >= 6 || Math.abs(curH - lastViewportH) >= 6)
+    ) {
+      lastViewportW = curW;
+      lastViewportH = curH;
+      prefSizePreset = 'auto';
+      savedWinSize = { w: curW, h: curH };
+      applyWindowSizePref();
+      if (resizeSaveTimer !== null) window.clearTimeout(resizeSaveTimer);
+      resizeSaveTimer = window.setTimeout(function () {
+        resizeSaveTimer = null;
+        prefBoardOnly = mod.isBoardOnlyMode();
+        saveStats();
+        if (keysModalOpen && activeSettingsTab === 'prefs') renderKeysModal();
+      }, 300);
+      return;
+    }
+    applyWindowSizePref();
   });
 
   function handleRoomUpdate(nextRoom) {
     var prevRoomId = currentRoom ? currentRoom.roomId : '';
     currentRoom = nextRoom || null;
-
-    if (currentRoom && currentRoom.self) {
-      if (typeof currentRoom.self.nick === 'string' && currentRoom.self.nick.trim()) {
-        hostNick = currentRoom.self.nick.trim();
-      }
-      if (typeof currentRoom.self.breed === 'string' && currentRoom.self.breed.trim()) {
-        hostBreed = currentRoom.self.breed.trim();
-      }
-      if (typeof currentRoom.self.avatarDataUrl === 'string' && currentRoom.self.avatarDataUrl.indexOf('data:image/') === 0) {
-        hostAvatarDataUrl = currentRoom.self.avatarDataUrl;
-      }
-      if (typeof currentRoom.self.pawDataUrl === 'string' && currentRoom.self.pawDataUrl.indexOf('data:image/') === 0) {
-        hostPawDataUrl = currentRoom.self.pawDataUrl;
-      }
-    }
+    applySelfRoomProfile(currentRoom);
 
     if (!currentRoom) {
       waitingInvite = false;
       if (inviteBannerEl) inviteBannerEl.classList.add('hidden');
       if (liveCoop) {
         liveCoop = false;
-        mod.detachLive('⚡ 好友已离开串门房间，当前棋局已保留');
+        mod.detachLive(tr('⚡ 好友已离开串门房间，当前棋局已保留', '⚡ Peer left room — board preserved'));
         syncBridgeUi();
       } else if (waitingMode) {
         mountSoloMode();
-        mod.notifyBubble('self', '⚡ 好友已离开串门房间，已切回单人练手', 2600);
+        mod.notifyBubble('self', tr('⚡ 好友已离开串门房间，已切回单人练手', '⚡ Peer left room — switched to Solo AI'), 2600);
       } else {
         mod.updateParticipants({
-          hostNick: hostNick,
+          hostNick: getEffectiveHostNick(),
           hostBreed: hostBreed,
           hostAvatarDataUrl: hostAvatarDataUrl,
           hostPawDataUrl: hostPawDataUrl,
@@ -4371,14 +6467,14 @@
       return;
     }
 
-    var nextPeerAvatar = (currentRoom.peer && typeof currentRoom.peer.avatarDataUrl === 'string') ? currentRoom.peer.avatarDataUrl : '';
-    var nextPeerPaw = (currentRoom.peer && typeof currentRoom.peer.pawDataUrl === 'string') ? currentRoom.peer.pawDataUrl : '';
+    var nextPeerAvatar = currentRoom.peer && isSafeImageDataUrl(currentRoom.peer.avatarDataUrl) ? currentRoom.peer.avatarDataUrl : '';
+    var nextPeerPaw = currentRoom.peer && isSafeImageDataUrl(currentRoom.peer.pawDataUrl) ? currentRoom.peer.pawDataUrl : '';
 
     // Auto-enter live co-op when accepted from Visit invite card or loopback dual-window
     if ((currentRoom.autoJoined || (currentRoom.loopback && !userChoseSolo)) && !liveCoop) {
       mountLiveMode(currentRoom);
       if (currentRoom.autoJoined) {
-        mod.notifyBubble('self', '🎮 已自动加入双猫五子棋联机！', 2800);
+        mod.notifyBubble('self', tr('🎮 已自动加入双猫五子棋联机！', '🎮 Auto-joined Dual-Cat Gomoku!'), 2800);
       }
       return;
     }
@@ -4389,11 +6485,11 @@
         return;
       }
       mod.updateParticipants({
-        hostNick: hostNick,
+        hostNick: getEffectiveHostNick(),
         hostBreed: hostBreed,
         hostAvatarDataUrl: hostAvatarDataUrl,
         hostPawDataUrl: hostPawDataUrl,
-        peerNick: (currentRoom.peer && currentRoom.peer.nick) || '好友猫',
+        peerNick: (currentRoom.peer && currentRoom.peer.nick) || tr('好友猫', 'Friend Cat'),
         peerBreed: (currentRoom.peer && currentRoom.peer.breed) || 'orange-tabby',
         peerAvatarDataUrl: nextPeerAvatar,
         peerPawDataUrl: nextPeerPaw,
@@ -4410,11 +6506,11 @@
       } else {
         waitingInvite = true;
         mod.updateParticipants({
-          hostNick: hostNick,
+          hostNick: getEffectiveHostNick(),
           hostBreed: hostBreed,
           hostAvatarDataUrl: hostAvatarDataUrl,
           hostPawDataUrl: hostPawDataUrl,
-          peerNick: (currentRoom.peer && currentRoom.peer.nick) || '好友猫',
+          peerNick: (currentRoom.peer && currentRoom.peer.nick) || tr('好友猫', 'Friend Cat'),
           peerBreed: (currentRoom.peer && currentRoom.peer.breed) || 'orange-tabby',
           peerAvatarDataUrl: nextPeerAvatar,
           peerPawDataUrl: nextPeerPaw,
@@ -4431,11 +6527,11 @@
         return;
       }
       mod.updateParticipants({
-        hostNick: hostNick,
+        hostNick: getEffectiveHostNick(),
         hostBreed: hostBreed,
         hostAvatarDataUrl: hostAvatarDataUrl,
         hostPawDataUrl: hostPawDataUrl,
-        peerNick: (currentRoom.peer && currentRoom.peer.nick) || '好友猫',
+        peerNick: (currentRoom.peer && currentRoom.peer.nick) || tr('好友猫', 'Friend Cat'),
         peerBreed: (currentRoom.peer && currentRoom.peer.breed) || 'orange-tabby',
         peerAvatarDataUrl: nextPeerAvatar,
         peerPawDataUrl: nextPeerPaw,
@@ -4443,7 +6539,7 @@
       });
     } else {
       mod.updateParticipants({
-        hostNick: hostNick,
+        hostNick: getEffectiveHostNick(),
         hostBreed: hostBreed,
         hostAvatarDataUrl: hostAvatarDataUrl,
         hostPawDataUrl: hostPawDataUrl,
@@ -4453,29 +6549,46 @@
   }
 
   async function boot() {
+    // Eagerly apply browser locale before awaiting host IPC to avoid initial-screen flash
+    setUiLocale((typeof navigator !== 'undefined' && navigator.language) || 'zh-CN');
+    syncStaticLocaleUi();
+    syncBridgeUi();
+
     if (!SDK) {
       mountSoloMode();
       return;
     }
 
     // Register event listeners before ready() so zero early host pushes are missed
-    if (typeof SDK.on === 'function') {
-      SDK.on('pet-changed', function (meta) {
+    var onPetEvent =
+      SDK.pet && typeof SDK.pet.on === 'function'
+        ? SDK.pet.on
+        : typeof SDK.on === 'function'
+          ? SDK.on
+          : null;
+
+    if (onPetEvent) {
+      onPetEvent('pet-changed', function (meta) {
         if (!meta || typeof meta !== 'object') return;
+        if (typeof meta.locale === 'string' && meta.locale.trim()) {
+          setUiLocale(meta.locale);
+          syncStaticLocaleUi();
+          syncBridgeUi();
+        }
         if (typeof meta.name === 'string' && meta.name.trim()) hostNick = meta.name.trim();
         if (typeof meta.breed === 'string' && meta.breed.trim()) hostBreed = meta.breed.trim();
-        if (typeof meta.avatarDataUrl === 'string' && meta.avatarDataUrl.indexOf('data:image/') === 0) {
-          hostAvatarDataUrl = meta.avatarDataUrl;
-        }
-        if (typeof meta.pawDataUrl === 'string' && meta.pawDataUrl.indexOf('data:image/') === 0) {
-          hostPawDataUrl = meta.pawDataUrl;
-        }
+        if (isSafeImageDataUrl(meta.avatarDataUrl)) hostAvatarDataUrl = meta.avatarDataUrl;
+        if (isSafeImageDataUrl(meta.pawDataUrl)) hostPawDataUrl = meta.pawDataUrl;
         mod.updateParticipants({
-          hostNick: hostNick,
+          hostNick: getEffectiveHostNick(),
           hostBreed: hostBreed,
           hostAvatarDataUrl: hostAvatarDataUrl,
           hostPawDataUrl: hostPawDataUrl,
         });
+      });
+
+      onPetEvent('privacyChanged', function (ev) {
+        mod.setPrivacyPaused(Boolean(ev && ev.active));
       });
     }
 
@@ -4485,9 +6598,12 @@
       });
 
       SDK.visit.on('invite', function () {
-        var peerName = (currentRoom && currentRoom.peer && currentRoom.peer.nick) || '好友';
+        var peerName = (currentRoom && currentRoom.peer && currentRoom.peer.nick) || tr('好友', 'Friend');
         if (inviteTextEl) {
-          inviteTextEl.textContent = '🎮 ' + peerName + ' 邀请你来一局双猫五子棋！';
+          inviteTextEl.textContent = tr(
+            '🎮 ' + peerName + ' 邀请你来一局双猫五子棋！',
+            '🎮 ' + peerName + ' invited you to Dual-Cat Gomoku!',
+          );
         }
         if (inviteBannerEl) inviteBannerEl.classList.remove('hidden');
         mod.playNoticeSound();
@@ -4497,7 +6613,7 @@
         waitingInvite = false;
         if (ev && ev.accept && currentRoom) {
           mountLiveMode(currentRoom);
-          mod.notifyBubble('self', '🎉 好友已接受邀请，实时对弈开局！', 2800);
+          mod.notifyBubble('self', tr('🎉 好友已接受邀请，实时对弈开局！', '🎉 Invite accepted — match started!'), 2800);
           try {
             if (SDK.pet && typeof SDK.pet.react === 'function') {
               Promise.resolve(SDK.pet.react('happy', { durationMs: 2000 })).catch(function () {});
@@ -4510,18 +6626,28 @@
             mod.updateParticipants({ waitingInvited: false });
           }
           syncBridgeUi();
-          mod.notifyBubble('self', '😅 好友暂时婉拒了五子棋邀请', 2600);
+          mod.notifyBubble('self', tr('😅 好友暂时婉拒了五子棋邀请', '😅 Peer declined the invite'), 2600);
         }
       });
 
       SDK.visit.on('inviteCancel', function () {
         if (inviteBannerEl) inviteBannerEl.classList.add('hidden');
-        mod.notifyBubble('peer', '好友取消了五子棋邀请', 2400);
+        mod.notifyBubble('peer', tr('好友取消了五子棋邀请', 'Peer canceled the invite'), 2400);
       });
 
       SDK.visit.on('msg', function (payload) {
         if (!payload || typeof payload !== 'object') return;
-        if (!liveCoop && currentRoom && typeof payload.t === 'string' && payload.t.indexOf('v_gomoku_') === 0) {
+        // Never yank a user who explicitly chose Solo AI back into live mode,
+        // and never auto-enter live mode on passive/stale hover, exit, or reply packets.
+        var pt = typeof payload.t === 'string' ? payload.t : '';
+        var canAutoEnter =
+          pt.indexOf('v_gomoku_') === 0 &&
+          pt !== 'v_gomoku_exit' &&
+          pt !== 'v_gomoku_hover' &&
+          pt !== 'v_gomoku_state_sync' &&
+          pt !== 'v_gomoku_undo_res' &&
+          pt !== 'v_gomoku_rematch_res';
+        if (!liveCoop && !userChoseSolo && currentRoom && canAutoEnter) {
           mountLiveMode(currentRoom);
         }
         if (liveCoop) {
@@ -4533,7 +6659,7 @@
         if (liveCoop) {
           liveCoop = false;
           waitingInvite = false;
-          mod.detachLive('🚪 好友退出了双猫五子棋窗口，棋局已保留');
+          mod.detachLive(tr('🚪 好友退出了双猫五子棋窗口，棋局已保留', '🚪 Peer closed Gomoku — board preserved'));
           syncBridgeUi();
         }
       });
@@ -4546,10 +6672,35 @@
           }
           syncBridgeUi();
         }
-        var detail = (err && (err.msg || err.code)) || '联机同步提示';
+        var detail = (err && (err.msg || err.code)) || tr('联机同步提示', 'Co-op sync notice');
         mod.notifyBubble('self', '⚠️ ' + detail, 3200);
       });
     }
+
+    window.addEventListener('beforeunload', function () {
+      if (resizeSaveTimer !== null) {
+        window.clearTimeout(resizeSaveTimer);
+        resizeSaveTimer = null;
+        prefBoardOnly = mod.isBoardOnlyMode();
+        saveStats();
+      }
+      if (liveCoop && currentRoom && SDK && SDK.visit) {
+        sendVisitPayload({ t: 'v_gomoku_exit' });
+        try {
+          Promise.resolve(SDK.visit.exit('window_closed')).catch(function () {});
+        } catch (_e) {
+          // ignore
+        }
+      }
+      if (!quickHiding && SDK && SDK.dock && typeof SDK.dock.clear === 'function') {
+        try {
+          Promise.resolve(SDK.dock.clear()).catch(function () {});
+        } catch (_e) {
+          // ignore
+        }
+      }
+      mod.unmount();
+    });
 
     var init = null;
     try {
@@ -4559,6 +6710,12 @@
     }
 
     var meta = (init && init.petMeta) || null;
+    if (init && (init.locale || (meta && meta.locale))) {
+      setUiLocale(init.locale || meta.locale);
+      syncStaticLocaleUi();
+      syncBridgeUi();
+    }
+
     try {
       if (SDK.pet && typeof SDK.pet.getMeta === 'function') {
         var freshMeta = await SDK.pet.getMeta();
@@ -4568,30 +6725,66 @@
       // fallback to init.petMeta or defaults
     }
 
+    if ((init && init.locale) || (meta && meta.locale)) {
+      setUiLocale((init && init.locale) || (meta && meta.locale));
+      syncStaticLocaleUi();
+      syncBridgeUi();
+    }
+
     if (meta && typeof meta === 'object') {
       if (typeof meta.name === 'string' && meta.name.trim()) hostNick = meta.name.trim();
       if (typeof meta.breed === 'string' && meta.breed.trim()) hostBreed = meta.breed.trim();
-      if (typeof meta.avatarDataUrl === 'string' && meta.avatarDataUrl.indexOf('data:image/') === 0) {
-        hostAvatarDataUrl = meta.avatarDataUrl;
-      }
-      if (typeof meta.pawDataUrl === 'string' && meta.pawDataUrl.indexOf('data:image/') === 0) {
-        hostPawDataUrl = meta.pawDataUrl;
-      }
+      if (isSafeImageDataUrl(meta.avatarDataUrl)) hostAvatarDataUrl = meta.avatarDataUrl;
+      if (isSafeImageDataUrl(meta.pawDataUrl)) hostPawDataUrl = meta.pawDataUrl;
     }
 
     try {
       if (SDK.storage && typeof SDK.storage.get === 'function') {
         var saved = await SDK.storage.get(STATS_STORAGE_KEY);
         if (saved && typeof saved === 'object') {
-          if (typeof saved.wins === 'number' && Number.isFinite(saved.wins)) stats.wins = saved.wins;
-          if (typeof saved.losses === 'number' && Number.isFinite(saved.losses)) stats.losses = saved.losses;
-          if (typeof saved.draws === 'number' && Number.isFinite(saved.draws)) stats.draws = saved.draws;
+          if (Number.isInteger(saved.wins) && saved.wins >= 0 && saved.wins <= 999999) stats.wins = saved.wins;
+          if (Number.isInteger(saved.losses) && saved.losses >= 0 && saved.losses <= 999999) stats.losses = saved.losses;
+          if (Number.isInteger(saved.draws) && saved.draws >= 0 && saved.draws <= 999999) stats.draws = saved.draws;
           if (typeof saved.muted === 'boolean') soundMuted = saved.muted;
+          if (typeof saved.stealth === 'boolean') stealthMode = saved.stealth;
+          if (typeof saved.boardOnly === 'boolean') prefBoardOnly = saved.boardOnly;
+          if (typeof saved.showCoords === 'boolean') prefShowCoords = saved.showCoords;
+          if (typeof saved.showNums === 'boolean') prefShowNums = saved.showNums;
+          if (typeof saved.renju === 'boolean') prefRenju = saved.renju;
+          if (typeof saved.sizePreset === 'string') prefSizePreset = sanitizeSizePreset(saved.sizePreset);
+          if (saved.winSize && typeof saved.winSize === 'object') {
+            savedWinSize = sanitizeSavedWinSize(saved.winSize);
+          }
+          if (saved.hotkeys && typeof saved.hotkeys === 'object') {
+            var loadedHotkeys = createDefaultHotkeys();
+            var usedSpecs = Object.create(null);
+            for (var hi = 0; hi < HOTKEY_DEFS.length; hi++) {
+              var hid = HOTKEY_DEFS[hi].id;
+              if (Object.prototype.hasOwnProperty.call(saved.hotkeys, hid)) {
+                var cleanSpec = sanitizeHotkeySpec(saved.hotkeys[hid]);
+                if (cleanSpec !== null) {
+                  loadedHotkeys[hid] = cleanSpec;
+                }
+              }
+              if (loadedHotkeys[hid]) {
+                if (usedSpecs[loadedHotkeys[hid]]) {
+                  loadedHotkeys[hid] = '';
+                } else {
+                  usedSpecs[loadedHotkeys[hid]] = true;
+                }
+              }
+            }
+            hotkeys = loadedHotkeys;
+          }
+          if (saved.soloResume && typeof saved.soloResume === 'object') {
+            pendingSoloResume = saved.soloResume;
+          }
         }
       }
     } catch (_e) {
       // ignore storage load error
     }
+    applyStealthTheme();
     renderStatsPill();
 
     var room = (init && init.room) || currentRoom || null;
@@ -4607,16 +6800,40 @@
     if (currentRoom && (currentRoom.autoJoined || currentRoom.loopback)) {
       mountLiveMode(currentRoom);
       if (currentRoom.autoJoined) {
-        mod.notifyBubble('self', '🎮 已自动加入双猫五子棋联机！', 2800);
+        mod.notifyBubble('self', tr('🎮 已自动加入双猫五子棋联机！', '🎮 Auto-joined Dual-Cat Gomoku!'), 2800);
       }
     } else if (currentRoom) {
       mountWaitingMode(currentRoom, Boolean(currentRoom.inviting));
       if (currentRoom.inviting) {
-        mod.notifyBubble('self', '🎮 已发出联机邀请，等待对方加入…', 3200);
+        mod.notifyBubble('self', tr('🎮 已发出联机邀请，等待对方加入…', '🎮 Invite sent — waiting for peer…'), 3200);
       }
     } else {
       mountSoloMode();
+      if (pendingSoloResume) {
+        var restored = mod.restoreSoloResume(pendingSoloResume);
+        pendingSoloResume = null;
+        saveStats();
+        if (restored) {
+          mod.notifyBubble('self', tr('✨ 已恢复上次隐藏的棋局', '✨ Restored your hidden board'), 2400);
+        }
+      }
     }
+
+    // Apply persisted view mode & remembered window/board size from last session
+    if (prefBoardOnly && !mod.isBoardOnlyMode()) {
+      mod.setBoardOnlyMode(true);
+    }
+    var desiredSize =
+      prefSizePreset !== 'auto' && SIZE_PRESETS[prefSizePreset]
+        ? SIZE_PRESETS[prefSizePreset]
+        : savedWinSize;
+    if (desiredSize) {
+      tryHostResizeWindow(desiredSize.w, desiredSize.h);
+    }
+    applyWindowSizePref();
+    lastViewportW = Math.round(window.innerWidth || 540);
+    lastViewportH = Math.round(window.innerHeight || 540);
+    prefsLoaded = true;
   }
 
   void boot();

@@ -2,7 +2,7 @@
 
 > **适用客户端版本**：**KuroCat `v5.2.7+`**（`apiVersion: 3`）
 > **官方与社区开源参考实现**：
-> - 双猫联机共玩：[`skills/dual-gomoku`](../skills/dual-gomoku)（`KCS-DUAL-GOMOKU` · 双猫五子棋 · `panel`，社区 @YuanXia119 共创，含真实猫爪与头像联机对弈）
+> - 双猫联机共玩：[`skills/dual-gomoku`](../skills/dual-gomoku)（`KCS-DUAL-GOMOKU` · 双猫五子棋 · `panel`，社区 YuanXia 共创，含真实猫爪与头像联机对弈）
 
 ---
 

@@ -11,8 +11,8 @@
       <header class="dg-bridge-bar">
         <div class="dg-bridge-left">
           <span class="dg-title">⚫ 双猫五子棋</span>
-          <span id="dg-live-pill" class="dg-live-pill demo">🐾 单人 AI 陪练</span>
-          <span id="dg-stats-pill" class="dg-stats-pill" title="累计战绩（仅保存在本地隔离存储）">胜 0 · 负 0</span>
+          <span id="dg-live-pill" class="dg-live-pill demo">🐾 单人 AI</span>
+          <span id="dg-stats-pill" class="dg-stats-pill" title="累计战绩（仅保存在本地隔离存储）">0胜0负</span>
         </div>
         <div class="dg-bridge-right">
           <button
@@ -22,7 +22,7 @@
             title="请先进入串门房间再邀请好友对弈"
             disabled
           >
-            🎮 邀请好友对弈
+            🎮 邀请
           </button>
           <button
             type="button"
@@ -30,9 +30,66 @@
             class="dg-mini-btn hidden"
             title="退出本次联机并切回单人 AI 陪练"
           >
-            🤖 单人 AI
+            🤖 AI
+          </button>
+          <button
+            type="button"
+            id="dg-btn-board-only"
+            class="dg-mini-btn"
+            title="切换纯棋盘摸鱼模式（隐藏侧栏与头像，可拖窗口边缘缩至 220×248）"
+            aria-pressed="false"
+          >
+            <span class="dg-bo-btn-ico">▦</span><span class="dg-bo-btn-txt"> 纯棋盘</span>
+          </button>
+          <button
+            type="button"
+            id="dg-btn-stealth"
+            class="dg-mini-btn icon"
+            title="切换低调摸鱼配色（浅灰极简纸感）"
+            aria-pressed="false"
+          >
+            🕶️
+          </button>
+          <button
+            type="button"
+            id="dg-btn-boss"
+            class="dg-mini-btn icon"
+            title="老板键：一键伪装工作便签（按 Esc 随时切换/恢复）"
+            aria-pressed="false"
+          >
+            🙈
+          </button>
+          <button
+            type="button"
+            id="dg-btn-hide"
+            class="dg-mini-btn icon"
+            title="快捷隐藏窗口（默认 Alt + H，自动保存棋局并保留桌宠挂件一键续盘）"
+          >
+            ▼
+          </button>
+          <button
+            type="button"
+            id="dg-btn-keys"
+            class="dg-mini-btn icon"
+            title="快捷键、窗口大小与偏好设置（自动记住上次设置）"
+            aria-haspopup="dialog"
+          >
+            ⚙️
           </button>
           <button type="button" id="dg-btn-mute" class="dg-mini-btn icon" title="开关落子与提示音效">🔊</button>
+        </div>
+      </header>
+
+      <header id="dg-board-only-bar" class="dg-board-only-bar" aria-label="Board-only toolbar">
+        <div class="dg-bo-left">
+          <span id="dg-bo-dot" class="dg-stone-dot black"></span>
+          <span id="dg-bo-status" class="dg-bo-status">轮到你 · 0:0</span>
+        </div>
+        <div class="dg-bo-right">
+          <button type="button" id="dg-bo-rematch" class="dg-mini-btn icon hidden" title="换先再来一局">🔄</button>
+          <button type="button" id="dg-bo-stealth" class="dg-mini-btn icon" title="切换低调浅灰配色">🕶️</button>
+          <button type="button" id="dg-bo-keys" class="dg-mini-btn icon" title="快捷键、窗口大小与偏好设置">⚙️</button>
+          <button type="button" id="dg-bo-restore" class="dg-mini-btn dg-bo-restore" title="返回正常完整界面">↩ 返回正常</button>
         </div>
       </header>
 
@@ -46,6 +103,79 @@
 
       <main id="dg-mount" class="dg-mount"></main>
       <canvas id="dg-paw-overlay" class="dg-paw-overlay" aria-hidden="true"></canvas>
+
+      <section id="dg-boss-cover" class="dg-boss-cover hidden" aria-label="Work Notes">
+        <div class="dg-boss-head">
+          <div class="dg-boss-title-wrap">
+            <span id="dg-boss-title" class="dg-boss-title">今日待办清单</span>
+            <span id="dg-boss-dot" class="dg-boss-dot" title=""></span>
+          </div>
+          <button type="button" id="dg-boss-resume" class="dg-boss-resume" title="Esc">↩</button>
+        </div>
+        <div class="dg-boss-list" id="dg-boss-list">
+          <label class="dg-boss-item"><input type="checkbox" checked /><span>核对本周需求文档与接口字段</span></label>
+          <label class="dg-boss-item"><input type="checkbox" /><span>整理回归测试用例与边界说明</span></label>
+          <label class="dg-boss-item"><input type="checkbox" /><span>复核发布前检查清单与配置项</span></label>
+          <label class="dg-boss-item"><input type="checkbox" /><span>同步跨组评审纪要并更新排期</span></label>
+        </div>
+        <div id="dg-boss-foot" class="dg-boss-foot">本地草稿 · 已自动保存</div>
+      </section>
+
+      <section
+        id="dg-keys-modal"
+        class="dg-keys-modal hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dg-keys-title"
+      >
+        <div class="dg-keys-card">
+          <div class="dg-keys-head">
+            <span id="dg-keys-title" class="dg-keys-title">⚙️ 快捷键与偏好设置</span>
+            <button type="button" id="dg-keys-close" class="dg-keys-close" title="关闭">×</button>
+          </div>
+          <div class="dg-settings-tabs" role="tablist">
+            <button type="button" id="dg-tab-hotkeys" class="dg-settings-tab active" role="tab" aria-selected="true">
+              ⌨️ 快捷键
+            </button>
+            <button type="button" id="dg-tab-prefs" class="dg-settings-tab" role="tab" aria-selected="false">
+              📐 窗口与偏好
+            </button>
+          </div>
+
+          <div id="dg-pane-hotkeys" class="dg-settings-pane">
+            <div id="dg-keys-hint" class="dg-keys-hint">
+              点击按键录制新键位（支持单键或 Ctrl/Alt/Shift 组合），录制时按 Backspace 可清空；可单独或全部恢复默认。
+            </div>
+            <div id="dg-keys-list" class="dg-keys-list"></div>
+          </div>
+
+          <div id="dg-pane-prefs" class="dg-settings-pane hidden">
+            <div class="dg-pref-section">
+              <div id="dg-pref-size-title" class="dg-pref-label">窗口 / 棋盘尺寸（每次打开自动保留）</div>
+              <div id="dg-pref-size-group" class="dg-pref-pills">
+                <button type="button" class="dg-pref-pill" data-size="auto">自适应</button>
+                <button type="button" class="dg-pref-pill" data-size="mini">迷你 240×272</button>
+                <button type="button" class="dg-pref-pill" data-size="compact">紧凑 340×390</button>
+                <button type="button" class="dg-pref-pill" data-size="classic">经典 540×540</button>
+              </div>
+              <div id="dg-pref-size-meta" class="dg-pref-meta">当前窗口 540×540 · 每次打开保持上次设置</div>
+            </div>
+            <div class="dg-pref-section">
+              <div id="dg-pref-opts-title" class="dg-pref-label">视图与棋盘偏好（更改即永久保存）</div>
+              <div id="dg-pref-toggles" class="dg-pref-grid"></div>
+            </div>
+          </div>
+
+          <div id="dg-keys-feedback" class="dg-keys-feedback"></div>
+          <div id="dg-keys-note" class="dg-keys-note">
+            提示：所有设置与窗口大小均自动保存在本地，下次打开延续上次配置直到再次修改。
+          </div>
+          <div class="dg-keys-foot">
+            <button type="button" id="dg-keys-reset-all" class="dg-mini-btn">↺ 恢复全部默认</button>
+            <button type="button" id="dg-keys-done" class="dg-mini-btn invite">完成</button>
+          </div>
+        </div>
+      </section>
     </div>
     <script src="./skill.js"></script>
   </body>
